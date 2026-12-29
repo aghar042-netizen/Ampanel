@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Test / tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Runtime data (never commit: contains credentials and encrypted panel data)
+panel.db
+panel.db-wal
+panel.db-shm
+panel.db-*.bak
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+private_receipts/
+.secret_key
+.env
+
+# Build / packaging
+build/
+dist/
+*.zip.bak
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

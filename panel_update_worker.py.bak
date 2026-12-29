@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Detached AMPanel ZIP updater. Runs outside the web service so restarting AMPanel
+cannot kill the updater before its health check or rollback."""
+import json, os, sys, time, shutil, zipfile, tempfile, stat, subprocess
+
+def write_state(path, state, lines=None, **extra):
+    data={"state":state,"updated":int(time.time()),"lines":lines or [],**extra}
+    tmp=path+".tmp"
+    with open(tmp,"w",encoding="utf-8") as f: json.dump(data,f,ensure_ascii=False)
+    os.replace(tmp,path)
+
+def main():
+    if len(sys.argv)!=7: raise SystemExit("usage: worker ZIP TARGET SERVICE VENV STATUS")
+    archive,target,service,venv,status=sys.argv[1:]
+    archive=os.path.realpath(archive); target=os.path.realpath(target)
+    lines=[]
+    def log(msg):
+        lines.append({"t":int(time.time()),"m":str(msg)[:400]})
+        lines[:]=lines[-600:]
+        write_state(status,"running",lines,step=len(lines),steps=6,zip=os.path.basename(archive))
+    changed=[]; backup=tempfile.mkdtemp(prefix="ampanel-update-backup-"); stage=tempfile.mkdtemp(prefix="ampanel-update-stage-")
+    try:
+        if not archive.startswith("/root/") or not os.path.isfile(archive): raise RuntimeError("Update ZIP is missing or outside /root")
+        log("Validating update archive")
+        excluded={".env",".env.example","ampanel.db","database.db"}
+        excluded_dirs={".git",".venv","venv","env","__pycache__","backups","backup","logs","uploads","private_receipts"}
+        members=[]
+        with zipfile.ZipFile(archive) as zf:
+            for info in zf.infolist():
+                name=info.filename.replace("\\","/")
+                parts=[x for x in name.split("/") if x not in ("",".")]
+                if not parts or name.startswith("/") or ".." in parts: continue
+                rel=parts[1:] if len(parts)>1 and parts[0].lower().startswith("ampanel") else parts
+                if not rel or any(x in excluded_dirs for x in rel) or rel[-1].lower() in excluded or rel[-1].lower().endswith((".db",".sqlite",".sqlite3",".db-wal",".db-shm")): continue
+                if info.is_dir() or stat.S_ISLNK(info.external_attr >> 16): continue
+                if info.file_size > 100*1024*1024: raise RuntimeError("An archive member is too large")
+                members.append((info,rel))
+            if not members: raise RuntimeError("ZIP contains no installable AMPanel files")
+            # Verify essential application files are included.
+            relnames={"/".join(rel) for _,rel in members}
+            if not any(x=="app.py" or x.endswith("/app.py") for x in relnames): raise RuntimeError("ZIP does not contain app.py")
+            for info,rel in members:
+                dst=os.path.realpath(os.path.join(stage,*rel))
+                if not dst.startswith(stage+os.sep): raise RuntimeError("Unsafe ZIP member")
+                os.makedirs(os.path.dirname(dst),exist_ok=True)
+                with zf.open(info) as src,open(dst,"wb") as out: shutil.copyfileobj(src,out)
+        log("Installing %d application files"%len(members))
+        for root,_,files in os.walk(stage):
+            for fn in files:
+                src=os.path.join(root,fn); rel=os.path.relpath(src,stage); dst=os.path.join(target,rel)
+                os.makedirs(os.path.dirname(dst),exist_ok=True)
+                old=None
+                if os.path.exists(dst):
+                    old=os.path.join(backup,rel); os.makedirs(os.path.dirname(old),exist_ok=True); shutil.copy2(dst,old)
+                changed.append((dst,old))
+                shutil.copy2(src,dst)
+        log("Application files installed; preserving database and environment")
+        req=os.path.join(target,"requirements.txt")
+        pip=os.path.join(venv,"bin","pip")
+        if os.path.isfile(req) and os.path.isfile(pip):
+            log("Installing Python dependencies")
+            p=subprocess.run([pip,"install","-q","-r",req],cwd=target,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=600)
+            if p.returncode: raise RuntimeError("Dependency installation failed: "+p.stdout.decode("utf-8","replace")[-1000:])
+        log("Restarting AMPanel service")
+        p=subprocess.run(["systemctl","restart",service+".service"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=90)
+        if p.returncode: raise RuntimeError("systemctl restart failed: "+p.stdout.decode("utf-8","replace")[-600:])
+        log("Waiting for service health check")
+        healthy=False
+        env_values={}
+        try:
+            for line in open(os.path.join(target,".env"),encoding="utf-8"):
+                if "=" in line and not line.lstrip().startswith("#"):
+                    k,v=line.rstrip("\n").split("=",1); env_values[k]=v.strip().strip('"').strip("'")
+        except OSError: pass
+        port=env_values.get("PORT","8080")
+        prefix=env_values.get("PANEL_URI_PATH","") or "/"
+        health_url="http://127.0.0.1:%s%s"%(port,prefix)
+        for _ in range(24):
+            time.sleep(1.5)
+            q=subprocess.run(["systemctl","is-active",service+".service"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+            if q.returncode==0 and q.stdout.decode().strip()=="active":
+                try:
+                    from urllib.request import urlopen
+                    with urlopen(health_url,timeout=3) as response:
+                        healthy = response.status in (200, 301, 302)
+                except Exception:
+                    healthy=False
+                if healthy: break
+        if not healthy: raise RuntimeError("Panel service did not become active after restart")
+        log("Update completed successfully")
+        write_state(status,"ok",lines,ok=True,finished=int(time.time()),zip=os.path.basename(archive))
+    except Exception as e:
+        lines.append({"t":int(time.time()),"m":"Update failed: "+str(e)[:350]})
+        try:
+            if changed:
+                lines.append({"t":int(time.time()),"m":"Restoring previous application files"})
+                for dst,old in reversed(changed):
+                    try:
+                        if old and os.path.exists(old): shutil.copy2(old,dst)
+                        elif os.path.exists(dst): os.remove(dst)
+                    except OSError as err: lines.append({"t":int(time.time()),"m":"Rollback warning: "+str(err)[:180]})
+                subprocess.run(["systemctl","restart",service+".service"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
+        except Exception: pass
+        write_state(status,"failed",lines,ok=False,finished=int(time.time()),error=str(e)[:350],rolled_back=bool(changed))
+        raise
+    finally:
+        shutil.rmtree(backup,ignore_errors=True); shutil.rmtree(stage,ignore_errors=True)
+
+if __name__=="__main__": main()

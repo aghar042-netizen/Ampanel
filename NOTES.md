@@ -1,0 +1,36 @@
+- 2026-12-12: pytest full run had 5 failures; all were stale/unisolated TESTS, app code untouched.
+- test_multi_panel_merge: POST /api/clients/merge-all is async -> expects 202 (was 200).
+- test_multi_panel_lifecycle: PUT used "q1" but client is "q1_usr" (fix23 rename leftover).
+- test_pasarguard_provider test_10: expected 8 users (am_user1, am_user2 + 6 pages), not 7.
+- test_bot_api_keys / test_panel_traffic_ledger: shared DB pollution; setUp now clears panels / forecast asserts only own admins.
+- 2026-12-12: Subscription page branding is now editable in Settings > Subscription (brand, support URL, Telegram URL, footer, show QR).
+- New module subbranding.py (parse/stored/resolve): setting wins, SUB_BRAND / SUB_SUPPORT_URL / SUB_TELEGRAM_URL env stay as fallback.
+- app.py hooks: _SUB_OPT_DEFAULTS, _sub_opts, _sub_parse_options, /api/sub-settings (adds env_defaults), subscription page render (adds footer, showQr).
+- sub_template.html: footer line under the credit; QR button hidden when showQr === false. panel-app.js: 5 new fields + save payload.
+- Tests: tests/test_sub_branding.py (+ test_sub_settings, test_sub_output pass). The HTML page render itself is not covered by a test.
+- 2026-12-12: Subscription page color palettes: default, ocean, sunset, emerald (Settings > Subscription > "Page color theme").
+- sub_template.html: palettes are :root[data-palette=X] blocks that only override colour variables (accent, mesh, spheres), for dark and light.
+- subbranding.py: new key sub_palette (PALETTES whitelist, invalid -> 400); app.py passes palette to the page (data.palette) and /api/sub-settings.
+- panel-app.js: palette <select> + payload key `palette`. Dark/Light toggle is unchanged and works on top of every palette.
+- Tests: test_sub_branding (palette cases) + test_sub_settings + test_sub_output pass; all 8 palette x mode combos rendered and checked visually.
+- 2026-12-12: Settings > Subscription is split into 4 tabs: link & domain, subscription page, VPN app, advanced. One Save button.
+- New module static/js/sub-settings-layout.js (tabs + grouping); load it in index.html before panel-app.js.
+- panel-app.js: { tab: id } markers in the field list choose the tab; English field labels now have Persian text. app.py untouched.
+- Tests: tests/test_sub_settings_layout.py, test_sub_settings, test_sub_branding, test_panel_address_navigation pass.
+- Checked in headless Chromium (desktop, fa, dark): all 4 tabs render with no page errors.
+- 2026-12-12: Optional TOTP 2FA for owner/admins at /api/login (field `code`); new module totp2fa.py (table totp, encrypted secret, 10 hashed one-use recovery codes).
+- UI: static/js/totp-settings.js (sidebar "Security" dialog), code field on the login page; api() errors now carry `code`.
+- Lockout escape: `python3 totp2fa.py disable <username>` in the install dir. API keys are unaffected; TOTP table is not in backups.
+- QR shows only if the optional `qrcode` package is installed (never an online QR service); otherwise the text key / otpauth link.
+- Tests: tests/test_totp2fa.py (11) + role/access/api/sub-settings suites pass; setup -> logout -> login with code checked in headless Chromium.
+- 2026-12-12: Admins can override sub page brand / support / Telegram (sidebar "My brand"); per field: client's admin > owner setting > env.
+- New module subbranding_admin.py (table admin_branding, GET/POST /api/my-branding, admin id from session only); static/js/my-branding.js.
+- app.py: sub page uses subbranding_admin.resolve(..., rows); inactive admin or mixed-admin link = owner values. panel.css: side-tools wraps.
+- All active admins may edit (no separate permission). admin_branding is not in panel backups.
+- Tests: tests/test_admin_branding.py (8) + sub branding/settings/output, multi-panel sub, role/access, totp pass.
+
+## رفع خطای TLS/SSL و نشان قرمز sync (2026-12-22)
+- tlsutil.py: خاموش‌کردن «بررسی SSL» دیگر با REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE نادیده گرفته نمی‌شود.
+- قطع‌شدن handshake دوباره تلاش می‌شود؛ پیام خطا علت دقیق (منقضی/self-signed/دامنه/پروتکل/قطع اتصال) را می‌گوید.
+- نشان «Last sync failed» با ذخیره‌ی موفق کاربر پاک می‌شود؛ خطای حلقه‌ی سهمیه خودش رفع می‌شود.
+- تست: tests/test_tls_and_sync_badge.py و StaleSyncBadgeTests در test_multi_panel_lifecycle.py
