@@ -78,16 +78,5 @@ jobs:
           cores: 2
           ram-size: 2048M
           heap-size: 512M
-          script: |
-            set -euo pipefail
-            adb wait-for-device
-            for i in $(seq 1 60); do
-              if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; then
-                break
-              fi
-              sleep 2
-            done
-            test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1"
-            adb install -r ./apk/app-debug.apk
-            adb shell pm path com.stablevpn.app
-            adb shell monkey -p com.stablevpn.app 1
+          script: >-
+            bash -euo pipefail -c 'adb wait-for-device; for i in $(seq 1 60); do if [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = "1" ]; then break; fi; sleep 2; done; test "$(adb shell getprop sys.boot_completed | tr -d "\r")" = "1"; adb install -r ./apk/app-debug.apk; adb shell pm path com.stablevpn.app; adb shell monkey -p com.stablevpn.app 1'
