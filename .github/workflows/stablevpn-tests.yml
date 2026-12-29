@@ -1,0 +1,58 @@
+name: StableVPN API tests
+
+on:
+  push:
+    branches:
+      - feature/stablevpn-storefront
+  pull_request:
+    branches:
+      - main
+      - feature/stablevpn-storefront
+  workflow_dispatch:
+
+concurrency:
+  group: stablevpn-ci-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  stablevpn:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Install test runner
+        run: python -m pip install pytest pytest-timeout
+      - name: Compile StableVPN modules
+        run: python -m py_compile stablevpn.py test_stablevpn.py tools/stablevpn_live_panel_smoke.py tools/stablevpn_live_order_smoke.py
+      - name: Run StableVPN integration tests
+        env:
+          OWNER_USER: owner
+          OWNER_PASS: test-owner-password-123
+          SECRET_KEY: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+          AMPANEL_SYNC_BG: "0"
+        run: python -m unittest -v test_stablevpn
+      - name: Run PasarGuard panel-access regression in isolation
+        env:
+          OWNER_USER: owner
+          OWNER_PASS: test-owner-password-123
+          SECRET_KEY: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+          AMPANEL_SYNC_BG: "0"
+        run: python -m pytest -vv --timeout=120 tests/test_admin_panel_access.py
+      - name: Run StableVPN and multi-provider regression suites
+        env:
+          OWNER_USER: owner
+          OWNER_PASS: test-owner-password-123
+          SECRET_KEY: kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+          AMPANEL_SYNC_BG: "0"
+        run: python -m pytest -vv --timeout=300 --maxfail=1 tests/test_migrations.py tests/test_insight_migrations.py tests/test_multi_panel_assignments.py tests/test_multi_panel_create.py tests/test_multi_panel_lifecycle.py tests/test_multi_panel_merge.py tests/test_multi_panel_sub.py tests/test_multi_panel_usage.py tests/test_pasarguard_provider.py tests/test_provider_contract.py test_stablevpn.py
