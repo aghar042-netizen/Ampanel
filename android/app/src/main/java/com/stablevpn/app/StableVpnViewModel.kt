@@ -1,5 +1,8 @@
 package com.stablevpn.app
 
+/** Fixed StableVPN customer API endpoint; users do not need to configure panel URLs. */
+const val DEFAULT_STABLEVPN_BASE_URL = "https://am.azhdarshop.ir:2061/ufuouyg729tfouyg/"
+
 import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
@@ -44,7 +47,7 @@ data class CheckoutAttempt(val planId: Int, val key: String, val receiptHash: St
 class StableVpnViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = StableVpnRepository(application)
     private val state = MutableStateFlow(
-        UiState(serverUrl = repository.savedServerUrl(), loggedIn = repository.hasSession())
+        UiState(serverUrl = DEFAULT_STABLEVPN_BASE_URL, loggedIn = repository.hasSession())
     )
     val ui: StateFlow<UiState> = state.asStateFlow()
 
@@ -101,8 +104,8 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun authenticate(serverUrl: String, username: String, password: String, register: Boolean, onDone: () -> Unit) {
-        val url = serverUrl.trim()
+    fun authenticate(username: String, password: String, register: Boolean, onDone: () -> Unit) {
+        val url = DEFAULT_STABLEVPN_BASE_URL
         viewModelScope.launch {
             state.update { it.copy(busy = true) }
             try {
