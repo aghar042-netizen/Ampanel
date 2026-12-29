@@ -100,6 +100,8 @@ class StableVpnRepository(context: Context) {
     fun hasSession(): Boolean = store.accessToken.isNotBlank()
     fun savedServerUrl(): String = store.serverUrl
     fun rememberServerUrl(value: String) { store.serverUrl = value }
+    /** Clears local session tokens while preserving the saved server URL. */
+    fun clearSession() { store.clearSession() }
 
     private fun api(baseUrl: String): StableVpnApi {
         val normalized = baseUrl.trim().let { if (it.endsWith("/")) it else "$it/" }
