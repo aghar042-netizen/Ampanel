@@ -46,6 +46,8 @@ jobs:
           "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
           "$BUILD_TOOLS/aapt" dump badging "$APK" | head -n 8
       - name: Install APK on Android 13 emulator
+        env:
+          ANDROID_I_WANT_MY_TCG: "yes"
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 33
@@ -54,7 +56,6 @@ jobs:
           profile: pixel_2
           force-avd-creation: true
           disable-animations: true
-          disable-linux-hw-accel: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
           cores: 2
           ram-size: 2048M
