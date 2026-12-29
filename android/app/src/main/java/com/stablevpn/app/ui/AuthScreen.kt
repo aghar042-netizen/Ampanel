@@ -16,22 +16,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 
-/** Sign-in and registration. Guests reach it from Buy, Renew or any private section. */
+/** Sign-in and registration use the StableVPN service endpoint configured by the app. */
 @Composable
 fun AuthScreen(
-    initialServerUrl: String,
     pendingPlanTitle: String?,
     busy: Boolean,
-    onSubmit: (serverUrl: String, username: String, password: String, register: Boolean) -> Unit,
+    onSubmit: (username: String, password: String, register: Boolean) -> Unit,
     onBack: () -> Unit
 ) {
-    var serverUrl by remember { mutableStateOf(initialServerUrl) }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var register by remember { mutableStateOf(false) }
 
-    val serverValid = serverUrl.trim().startsWith("https://", ignoreCase = true)
-    val formValid = serverValid && username.trim().length in 3..32 && password.length in 8..128
+    val formValid = username.trim().length in 3..32 && password.length in 8..128
 
     Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
@@ -44,14 +41,6 @@ fun AuthScreen(
         )
 
         SectionCard {
-            OutlinedTextField(
-                value = serverUrl,
-                onValueChange = { serverUrl = it },
-                label = { Text("آدرس سرور (HTTPS)") },
-                placeholder = { Text("https://panel.example.com/") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
             OutlinedTextField(
                 value = username,
                 onValueChange = { username = it },
@@ -76,7 +65,7 @@ fun AuthScreen(
                     else -> "ورود"
                 },
                 enabled = formValid && !busy,
-                onClick = { onSubmit(serverUrl.trim(), username.trim(), password, register) }
+                onClick = { onSubmit(username.trim(), password, register) }
             )
             OutlinedButton(onClick = { register = !register }, modifier = Modifier.fillMaxWidth()) {
                 Text(if (register) "قبلاً حساب دارم؛ ورود" else "حساب ندارم؛ ثبت‌نام")
