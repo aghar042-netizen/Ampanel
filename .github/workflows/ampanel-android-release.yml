@@ -18,6 +18,8 @@ concurrency:
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
+    env:
+      ANDROID_I_WANT_MY_TCG: "yes"
     timeout-minutes: 60
     steps:
       - name: Checkout source
