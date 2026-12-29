@@ -77,7 +77,6 @@ fun StableVpnRoot(vm: StableVpnViewModel = viewModel(), servers: ServersViewMode
         }
     }
 
-    // Buy from a guest: remember the plan, sign in, then continue to checkout. There is no guest checkout.
     fun buy(plan: Plan) {
         if (ui.loggedIn) {
             vm.beginCheckout(plan)
@@ -114,7 +113,7 @@ fun StableVpnRoot(vm: StableVpnViewModel = viewModel(), servers: ServersViewMode
                     cards = ui.cards,
                     busy = ui.busy,
                     onSubmit = { uri ->
-                        vm.submitOrder(plan, uri) { _ ->
+                        vm.submitOrder(plan, uri) {
                             checkoutPlan = null
                             tab = AppTab.ORDERS
                         }
@@ -126,11 +125,10 @@ fun StableVpnRoot(vm: StableVpnViewModel = viewModel(), servers: ServersViewMode
                 )
 
                 showAuth -> AuthScreen(
-                    initialServerUrl = ui.serverUrl,
                     pendingPlanTitle = vm.pendingPlanPreview()?.title,
                     busy = ui.busy,
-                    onSubmit = { url, username, password, register ->
-                        vm.authenticate(url, username, password, register) {
+                    onSubmit = { username, password, register ->
+                        vm.authenticate(username, password, register) {
                             showAuth = false
                             val pending = vm.takePendingPlan()
                             if (pending != null) {
@@ -201,7 +199,6 @@ fun StableVpnRoot(vm: StableVpnViewModel = viewModel(), servers: ServersViewMode
     }
 }
 
-/** Private tabs show a sign-in prompt to guests instead of any private data. */
 @Composable
 private fun GatedPage(
     title: String,
