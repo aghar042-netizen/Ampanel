@@ -1,8 +1,5 @@
 package com.stablevpn.app
 
-/** Fixed StableVPN customer API endpoint; users do not need to configure panel URLs. */
-const val DEFAULT_STABLEVPN_BASE_URL = "https://am.azhdarshop.ir:2061/ufuouyg729tfouyg/"
-
 import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
@@ -18,6 +15,10 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
+
+
+/** Fixed StableVPN customer API endpoint; users do not need to configure panel URLs. */
+const val DEFAULT_STABLEVPN_BASE_URL = "https://am.azhdarshop.ir:2061/ufuouyg729tfouyg/"
 
 /** Loading state for one screen's data. */
 sealed interface Load<out T> {
