@@ -1,9 +1,8 @@
-name: Ampanel Android APK Release
+name: Stable VPN Android APK Release
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
     paths:
       - ".github/workflows/ampanel-android-release.yml"
       - "android/**"
@@ -32,16 +31,25 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
-      - name: Build debug APK
+      - name: Clean build APK
         working-directory: android
-        run: gradle --no-daemon :app:assembleDebug
-      - name: Verify APK
-        run: test -s android/app/build/outputs/apk/debug/app-debug.apk
+        run: gradle --no-daemon --no-build-cache clean :app:assembleDebug
+      - name: Validate APK archive, signature and package metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          unzip -t "$APK"
+          BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          "$BUILD_TOOLS/zipalign" -c -v 4 "$APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$BUILD_TOOLS/aapt" dump badging "$APK" | head -n 8
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.2
-          name: Stable VPN Android v1.0.2
+          tag_name: v1.0.3
+          name: Stable VPN Android v1.0.3
           target_commitish: main
           generate_release_notes: true
           fail_on_unmatched_files: true
