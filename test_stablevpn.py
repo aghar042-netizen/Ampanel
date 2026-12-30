@@ -99,7 +99,9 @@ class Flow(unittest.TestCase):
             def buy(key):
                 return buyer.post(A + "/orders", headers={**h, "Idempotency-Key": key},
                               data={"plan_id": "1", "receipt": (io.BytesIO(b"\xff\xd8\xff0"), "a.jpg")})
-            first = buy("1").get_json()["id"]
+            first_response = buy("1")
+            self.assertIn(first_response.status_code, (200, 201), f"first purchase rejected: {first_response.status_code} {first_response.get_json()}")
+            first = first_response.get_json()["id"]
             # Replaying the same idempotency key returns the original order.
             self.assertEqual(buy("1").get_json()["id"], first)
             self.assertEqual(buy("2").status_code, 409)
