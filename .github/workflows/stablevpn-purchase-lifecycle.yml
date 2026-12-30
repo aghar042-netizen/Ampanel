@@ -1,0 +1,36 @@
+name: StableVPN purchase and renewal lifecycle
+
+on:
+  push:
+    branches:
+      - release/stablevpn-1.0.6
+    paths:
+      - "stablevpn.py"
+      - "migrations.py"
+      - "tests/test_purchase_lifecycle.py"
+      - ".github/workflows/stablevpn-purchase-lifecycle.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  purchase-renewal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Install test runner
+        run: python -m pip install pytest pytest-timeout
+      - name: Compile changed modules
+        run: python -m py_compile app.py migrations.py stablevpn.py
+      - name: Run isolated purchase and renewal lifecycle tests
+        run: python -m pytest -vv --timeout=180 tests/test_purchase_lifecycle.py
