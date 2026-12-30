@@ -622,6 +622,12 @@ def _m_stablevpn_security_and_indexes(conn):
         conn.execute(sql)
 
 
+def _m21_stablevpn_order_recovery(conn):
+    # Track whether an order has started a remote write and how many approval attempts occurred.
+    add_column(conn, "svpn_orders", "provider_touched", "INTEGER NOT NULL DEFAULT 0")
+    add_column(conn, "svpn_orders", "attempts", "INTEGER NOT NULL DEFAULT 0")
+
+
 MIGRATIONS = [
     (1, "baseline_v7", _m1_baseline),
     (2, "audit_context_and_indexes", _m2_audit_context_and_indexes),
@@ -643,6 +649,7 @@ MIGRATIONS = [
     (18, "unified_multi_panel_subscriptions", _m18_unified_multi_panel_subscriptions),
     (19, "stablevpn", _m_stablevpn),
     (20, "stablevpn_security_and_indexes", _m_stablevpn_security_and_indexes),
+    (21, "stablevpn_order_recovery", _m21_stablevpn_order_recovery),
 ]
 
 
