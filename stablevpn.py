@@ -266,6 +266,13 @@ def create_blueprint(xp):
     @bp.get(API + "/orders")
     def my_orders():
         rows = many("SELECT id,status,plan,amount,created,note FROM svpn_orders WHERE uid=? ORDER BY id DESC LIMIT 50", user())
+        # The plan column stores the full plan as JSON. Return only its title so
+        # the app shows a readable name instead of raw JSON.
+        for r in rows:
+            try:
+                r["plan"] = json.loads(r["plan"]).get("title") or r["plan"]
+            except (TypeError, ValueError, AttributeError):
+                pass
         # Expose the real lifecycle state so the app can distinguish review,
         # provisioning and recovery-required orders instead of showing false pending.
         return jsonify(rows)
