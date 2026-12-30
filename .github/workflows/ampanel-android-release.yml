@@ -1,4 +1,5 @@
 name: Stable VPN Android 1.0.6 Test Release
+# Release-branch validation run; publishing remains gated by emulator installation.
 
 on:
   push:
