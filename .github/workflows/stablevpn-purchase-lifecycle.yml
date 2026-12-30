@@ -1,4 +1,5 @@
 name: StableVPN purchase and renewal lifecycle
+# Runs the isolated fake-provider purchase/renewal suite for this release branch.
 
 on:
   push:
