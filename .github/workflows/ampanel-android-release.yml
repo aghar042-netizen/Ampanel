@@ -90,7 +90,6 @@ jobs:
             bash -euo pipefail -c 'adb wait-for-device; for i in $(seq 1 60); do if [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = "1" ]; then break; fi; sleep 2; done; test "$(adb shell getprop sys.boot_completed | tr -d "\r")" = "1"; adb install -r ./apk/app-debug.apk; adb shell pm path com.stablevpn.app; adb shell monkey -p com.stablevpn.app 1'
 
   publish-test-release:
-    if: github.event_name != 'pull_request'
     needs: install-test
     runs-on: ubuntu-latest
     steps:
@@ -99,7 +98,7 @@ jobs:
         with:
           name: stablevpn-1.0.6-debug-apk
           path: ./release
-      - name: Publish GitHub test release v1.0.6
+      - name: Publish GitHub test prerelease v1.0.6
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.6-test-final
