@@ -10,6 +10,9 @@ on:
       - "migrations.py"
       - "tests/test_purchase_lifecycle.py"
       - ".github/workflows/stablevpn-purchase-lifecycle.yml"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
