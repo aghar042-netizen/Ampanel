@@ -356,6 +356,7 @@ def create_blueprint(xp):
                 if not local or not binding:
                     raise Fail("کاربر در پنل مقصد وجود دارد اما اتصال محلی AMPanel کامل نیست؛ بازیابی دستی لازم است", 409)
             else:
+                run("UPDATE svpn_orders SET provider_touched=1 WHERE id=?", o["id"])
                 result = amp(xp.clients_add, dict(
                     name=email, panel=panel, volume=want, days=int(p["days"]),
                     assignments=[{"panel_id": panel, "rtype": rtype, "ids": [str(inbound)]}]
@@ -379,6 +380,7 @@ def create_blueprint(xp):
                 # timed out. With a matching local binding, reconcile it to the
                 # exact stored target instead of creating a duplicate or falsely
                 # marking the order complete.
+                run("UPDATE svpn_orders SET provider_touched=1 WHERE id=?", o["id"])
                 xp.PM.provider(panel).update_user(
                     email, remote.get("remote_id") or "", quota_bytes=expected_bytes,
                     expire_ms=expected_expiry, status="active", group_ids=[inbound])
@@ -412,6 +414,7 @@ def create_blueprint(xp):
             if not before:
                 raise Fail("کاربر قبلی در پنل مقصد پیدا نشد؛ برای جلوگیری از ساخت اشتباهی، تمدید متوقف شد", 409)
             provider = xp.PM.provider(panel)
+            run("UPDATE svpn_orders SET provider_touched=1 WHERE id=?", o["id"])
             provider.update_user(email, before.get("remote_id") or "", quota_bytes=expected_bytes,
                                  expire_ms=int(o["target_exp"]), status="active", group_ids=group_ids)
             verified = _verify_remote(panel, email, expected_bytes, int(o["target_exp"]))
@@ -431,8 +434,10 @@ def create_blueprint(xp):
     @auth(owner=True)
     def approve(oid):
         now = int(time.time())
-        if not run("""UPDATE svpn_orders SET status='provisioning',updated=? WHERE id=? AND
-                      (status IN ('pending','failed') OR (status='provisioning' AND updated<?))""", now, oid, now - 300)[1]:
+        # Claim only pending/failed rows. Never automatically steal a live provisioning
+        # operation: a second worker could otherwise duplicate a remote panel write.
+        if not run("""UPDATE svpn_orders SET status='provisioning',updated=?,attempts=attempts+1
+                      WHERE id=? AND status IN ('pending','failed')""", now, oid)[1]:
             raise Fail("این سفارش قابل تایید نیست", 409)
         try:
             provision(one("SELECT * FROM svpn_orders WHERE id=?", oid))
@@ -456,6 +461,35 @@ def create_blueprint(xp):
         if not run("UPDATE svpn_orders SET status='rejected',note=? WHERE id=? AND status='pending'", why, oid)[1]:
             raise Fail("فقط سفارش در انتظار قابل رد است", 409)
         xp.audit("svpn_reject", oid, True, why)
+        return jsonify(ok=1)
+
+    @bp.post(ADM + "/orders/<int:oid>/cancel")
+    @auth(owner=True)
+    def cancel_failed(oid):
+        # A failed order may be cancelled only when no AMPanel/provider write started.
+        why = str(body().get("reason", "")).strip()[:300]
+        if not why:
+            raise Fail("دلیل لغو الزامی است")
+        if run("""UPDATE svpn_orders SET status='rejected',note=? WHERE id=? AND status='failed'
+                  AND provider_touched=0""", why, oid)[1]:
+            xp.audit("svpn_cancel_failed", oid, True, why)
+            return jsonify(ok=1)
+        o = one("SELECT status,provider_touched FROM svpn_orders WHERE id=?", oid)
+        if not o:
+            raise Fail("پیدا نشد", 404)
+        if o["status"] != "failed":
+            raise Fail("فقط سفارش ناموفق قابل لغو است", 409)
+        raise Fail("عملیات روی پنل شروع شده است؛ وضعیت را در پنل بررسی و سپس دوباره تأیید کنید", 409)
+
+    @bp.post(ADM + "/orders/<int:oid>/recover")
+    @auth(owner=True)
+    def recover_stuck(oid):
+        # Recovery is an explicit admin action after a provisioning worker has stalled.
+        cutoff = int(time.time()) - 300
+        if not run("""UPDATE svpn_orders SET status='failed',note=? WHERE id=? AND status='provisioning'
+                      AND updated<?""", "عملیات متوقف شده بود؛ وضعیت پنل را بررسی و دوباره تأیید کنید", oid, cutoff)[1]:
+            raise Fail("فقط سفارش متوقف‌شده (بیش از ۵ دقیقه در حال پردازش) قابل بازیابی است", 409)
+        xp.audit("svpn_recover", oid, True, "stuck provisioning order marked failed")
         return jsonify(ok=1)
 
     @bp.get(ADM + "/orders/<int:oid>/receipt")
