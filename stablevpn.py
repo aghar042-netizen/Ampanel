@@ -1,5 +1,6 @@
 """StableVPN sales inside AMPanel. App API: /api/stablevpn/v1, owner: /stablevpn."""
 # Order recovery safeguards are covered by tests/test_purchase_lifecycle.py.
+# Final release-candidate CI validation marker.
 import base64, hashlib, json, math, os, secrets, time, sqlite3
 from datetime import datetime, timezone
 from flask import Blueprint, g, jsonify, request, send_file, send_from_directory
