@@ -152,7 +152,7 @@ class Flow(unittest.TestCase):
             pg_customer = xp.app.test_client()
             pg_headers = {"Authorization": "Bearer " + pg_customer.post(A + "/register", json={"username": "pg_buyer", "password": "pg-buyer-pass-123"}).get_json()["token"]}
             pg_order = pg_customer.post(A + "/orders", headers={**pg_headers, "Idempotency-Key": "pg-new"},
-                                        data={"plan_id": str(pg_plan_id), "receipt": (io.BytesIO(b"\\xff\\xd8\\xff0"), "p.jpg")})
+                                        data={"plan_id": str(pg_plan_id), "receipt": (io.BytesIO(b"\xff\xd8\xff0"), "p.jpg")})
             self.assertEqual(pg_order.status_code, 201)
             pg_oid = pg_order.get_json()["id"]
             self.assertEqual(o.post(f"{M}/orders/{pg_oid}/approve", json={}).status_code, 200)
