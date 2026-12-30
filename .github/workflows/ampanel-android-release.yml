@@ -18,7 +18,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: stablevpn-android-1-0-6
+  group: stablevpn-android-1-0-6-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
