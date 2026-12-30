@@ -88,17 +88,19 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             state.update { it.copy(busy = true, service = Load.Loading, orders = Load.Loading) }
             try {
-                val subscription = repository.loadSubscription(url)
-                val orders = repository.loadOrders(url)
-                val cards = repository.loadCards(url)
-                state.update {
-                    it.copy(service = Load.Ready(subscription), orders = Load.Ready(orders), cards = cards)
+                // Each part loads on its own, so a failing subscription does not hide orders or cards.
+                val service = loadPart { repository.loadSubscription(url) }
+                val orders = loadPart { repository.loadOrders(url) }
+                val cards = try {
+                    repository.loadCards(url)
+                } catch (e: SessionExpiredException) {
+                    throw e
+                } catch (e: Exception) {
+                    emptyList()
                 }
+                state.update { it.copy(service = service, orders = orders, cards = cards) }
             } catch (e: SessionExpiredException) {
                 expireSession()
-            } catch (e: Exception) {
-                val message = messageOf(e)
-                state.update { it.copy(service = Load.Failed(message), orders = Load.Failed(message)) }
             } finally {
                 state.update { it.copy(busy = false) }
             }
@@ -186,7 +188,8 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
                 expireSession()
             } catch (e: ApiException) {
                 // A 4xx is a definitive answer. Retrying with the same key cannot succeed, so start over next time.
-                if (e.httpCode in 400..499) attempt = null
+                // 429 is temporary, so the same key stays valid for the retry.
+                if (e.httpCode in 400..499 && e.httpCode != 429) attempt = null
                 state.update { it.copy(notice = e.message) }
             } catch (e: IOException) {
                 state.update {
@@ -198,6 +201,15 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
                 state.update { it.copy(busy = false) }
             }
         }
+    }
+
+    /** Runs one load and turns its failure into a screen-level message. Session expiry still propagates. */
+    private suspend fun <T> loadPart(block: suspend () -> T): Load<T> = try {
+        Load.Ready(block())
+    } catch (e: SessionExpiredException) {
+        throw e
+    } catch (e: Exception) {
+        Load.Failed(messageOf(e))
     }
 
     private fun expireSession() {

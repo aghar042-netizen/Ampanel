@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.google.gson.JsonParser
 import com.stablevpn.app.CustomerOrder
 import com.stablevpn.app.Load
 
@@ -36,7 +37,7 @@ private fun OrderCard(order: CustomerOrder) {
     SectionCard {
         Text("سفارش #${order.id}", style = MaterialTheme.typography.titleMedium, color = Brand.Navy)
         KeyValue("وضعیت", orderStatusLabel(order.status))
-        KeyValue("پلن", order.plan.ifBlank { "نامشخص" })
+        KeyValue("پلن", planTitle(order.plan))
         KeyValue("مبلغ", "${order.amount} تومان")
         if (!order.note.isNullOrBlank()) {
             Text(order.note.orEmpty(), color = Color(0xFF5B6B82))
@@ -51,4 +52,15 @@ private fun orderStatusLabel(value: String): String = when (value.lowercase()) {
     "rejected" -> "رد شده"
     "failed" -> "نیازمند بررسی مجدد"
     else -> value.ifBlank { "نامشخص" }
+}
+
+/** Some orders store the plan as JSON. Show its title rather than the raw text. */
+private fun planTitle(value: String): String {
+    val trimmed = value.trim()
+    if (!trimmed.startsWith("{")) return trimmed.ifBlank { "نامشخص" }
+    return try {
+        JsonParser.parseString(trimmed).asJsonObject.get("title")?.asString?.takeIf { it.isNotBlank() } ?: "نامشخص"
+    } catch (_: Exception) {
+        "نامشخص"
+    }
 }
