@@ -1,3 +1,11 @@
+## 2026-12-30 — Automatic cleanup of ended clients: fixes
+
+- PasarGuard users are now deleted through the PasarGuard API (deletion always failed before).
+- A user registered on several panels is deleted from all of them, and only when ended everywhere it is listed; if a bound panel cannot be checked, the user is kept.
+- Expiry/quota `0` on the panel means unlimited; stale local values no longer cause deletion.
+- Users whose deletion fails no longer use up the per-run limit and block the others.
+- A panel whose sync is still running is skipped instead of aborting the whole run.
+
 ## 2026-12-14 — Users page and connected panels
 
 - PasarGuard online status now works (from each user's `online_at`, 120 s window); PasarGuard panels are no longer reported as "online status unavailable".
