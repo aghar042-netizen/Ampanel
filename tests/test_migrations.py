@@ -30,7 +30,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_upgrade_preserves_data_and_adds_columns(self):
         self.legacy_db()
-        self.assertEqual(migrations.run(self.path), list(range(1, 21)))
+        self.assertEqual(migrations.run(self.path), list(range(1, 22)))
         c = sqlite3.connect(self.path)
         self.assertEqual(c.execute("SELECT email,volume,sub_id FROM clients").fetchall(), [("a@x", 10.0, "sid1")])
         self.assertEqual(c.execute("SELECT group_name FROM clients WHERE email='a@x'").fetchone(), ("reseller",))
@@ -63,6 +63,10 @@ class MigrationTests(unittest.TestCase):
         for t in ("svpn_users", "svpn_sessions", "svpn_plans", "svpn_orders",
                   "svpn_subscriptions", "svpn_settings", "svpn_rate_limits"):
             self.assertIsNotNone(c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone())
+        # migration 21: safe StableVPN failed-order recovery metadata
+        order_cols = [r[1] for r in c.execute("PRAGMA table_info(svpn_orders)")]
+        for needed in ("provider_touched", "attempts"):
+            self.assertIn(needed, order_cols)
 
     def test_m17_backfills_bindings_for_existing_clients(self):
         self.legacy_db()
