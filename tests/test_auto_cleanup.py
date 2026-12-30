@@ -175,6 +175,88 @@ class Evaluation(Base):
         with xp.db() as c:
             self.assertEqual(c.execute("SELECT COUNT(*) FROM audit WHERE action='client_auto_delete' AND actor='auto-cleanup'").fetchone()[0], 1)
 
+    def overdue(self):
+        self.enable(days=1)
+        cfg = xp._cleanup_cfg(); cfg["enabled_at"] = 1
+        xp._setting_set({"auto_cleanup": json.dumps(cfg)})
+
+    def left(self):
+        with xp.db() as c:
+            return {r[0] for r in c.execute("SELECT email FROM clients")}
+
+    def test_failing_users_do_not_block_the_queue(self):
+        self.use([cl("old_exp", exp_days=-30), cl("fresh_exp", exp_days=-20)])
+        self.enable(days=1, max_per_run=1)
+        cfg = xp._cleanup_cfg(); cfg["enabled_at"] = 1
+        xp._setting_set({"auto_cleanup": json.dumps(cfg)})
+
+        def remote(p, email, ib, uid):
+            if email == "old_exp":
+                raise xp.XErr("boom")
+        with mock.patch.object(xp, "_del_client_remote", side_effect=remote):
+            res = xp._cleanup_run(True)
+        self.assertEqual((res["deleted"], res["failed"]), (1, 1))
+        self.assertIn("old_exp", self.left())
+        self.assertNotIn("fresh_exp", self.left())
+
+    def test_unlimited_on_panel_ignores_stale_local_values(self):
+        with xp.db() as c:
+            c.execute("UPDATE clients SET expiry=1000 WHERE email='renewed'")
+        self.use([cl("renewed", used_gb=50, total_gb=0)])
+        self.overdue()
+        self.assertEqual(xp._cleanup_run(True)["deleted"], 0)
+
+    def two_panels(self, second, **kw):
+        with xp.db() as c:
+            c.execute("INSERT INTO panels(id,name,url,username,pw) VALUES(2,'P2','http://y','u','p')")
+            for pid in (1, 2):
+                c.execute("INSERT OR REPLACE INTO client_panel_bindings(email,panel_id,status) VALUES('old_exp',?,'synced')", (pid,))
+        self.addCleanup(self.drop_bindings)
+        p = mock.patch.object(xp, "SYNC", FakeSync({1: snap([cl("old_exp", exp_days=-30)]), 2: snap(second, **kw)}))
+        p.start(); self.addCleanup(p.stop)
+        self.overdue()
+
+    def drop_bindings(self):
+        with xp.db() as c:
+            c.execute("DELETE FROM client_panel_bindings")
+
+    def test_multi_panel_deleted_everywhere(self):
+        self.two_panels([cl("old_exp", exp_days=-30)])
+        res = xp._cleanup_run(True)
+        self.assertEqual((res["deleted"], len(self.deleted)), (1, 2))
+        self.assertNotIn("old_exp", self.left())
+
+    def test_multi_panel_kept_while_active_or_unchecked(self):
+        for second, kw in (([cl("old_exp", exp_days=30)], {}), ([], dict(status="error"))):
+            with self.subTest(kw=kw):
+                with xp.db() as c:
+                    c.execute("DELETE FROM panels WHERE id=2")
+                self.two_panels(second, **kw)
+                self.assertEqual(xp._cleanup_run(True)["deleted"], 0)
+                self.assertEqual(self.deleted, [])
+
+    def test_multi_panel_partial_failure_keeps_record(self):
+        self.two_panels([cl("old_exp", exp_days=-30)])
+
+        def remote(p, email, ib, uid):
+            if p["id"] == 2:
+                raise xp.XErr("boom")
+        with mock.patch.object(xp, "_del_client_remote", side_effect=remote):
+            res = xp._cleanup_run(True)
+        self.assertEqual((res["deleted"], res["failed"]), (0, 1))
+        with xp.db() as c:
+            self.assertEqual(c.execute("SELECT panel_id FROM clients WHERE email='old_exp'").fetchone()[0], 2)
+
+    def test_pasarguard_uses_its_own_delete(self):
+        with xp.db() as c:
+            c.execute("UPDATE panels SET ptype='pasarguard' WHERE id=1")
+        self.use([cl("old_exp", exp_days=-30)])
+        self.overdue()
+        with mock.patch.object(xp, "_delete_on_panel", return_value=True) as pg:
+            self.assertEqual(xp._cleanup_run(True)["deleted"], 1)
+        pg.assert_called_once()
+        self.assertEqual(self.deleted, [])
+
 
 if __name__ == "__main__":
     unittest.main()

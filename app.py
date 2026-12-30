@@ -12738,6 +12738,9 @@ def _start_telegram_scheduler():
 #   * only panels whose latest sync is fully healthy are evaluated (never delete on stale/partial data);
 #   * the countdown of clients that were already ended when the feature is enabled starts at activation;
 #   * a renewed / topped-up client leaves the "ended" state and its countdown is dropped;
+#   * a registered user on several panels is one user: it is deleted only when it is ended on every
+#     panel that still lists it and all of its bound panels could be checked;
+#   * the live panel is authoritative: expiry/quota 0 there means unlimited;
 #   * at most `max_per_run` deletions per run; a DB lease keeps multiple workers from racing.
 _CLEANUP_KEY = "auto_cleanup"
 _CLEANUP_INTERVAL = 900          # seconds between scheduler checks
@@ -12780,11 +12783,18 @@ def _cleanup_evaluate(cfg, now=None, live=False, record=False):
     now = int(now or time.time())
     with db() as c:
         panels = [dict(r) for r in c.execute("SELECT id,name FROM panels ORDER BY id")]
-        local = {(r["panel_id"], str(r["email"] or "").strip().casefold()): dict(r)
-                 for r in c.execute("SELECT * FROM clients")}
+        local, bound = {}, {}     # e-mail -> AMPanel record / panel ids it is registered on
+        for r in c.execute("SELECT * FROM clients"):
+            ck = str(r["email"] or "").strip().casefold()
+            local[ck] = dict(r)
+            if r["panel_id"]:
+                bound.setdefault(ck, set()).add(int(r["panel_id"]))
+        for r in c.execute("SELECT email,panel_id FROM client_panel_bindings"):
+            bound.setdefault(str(r["email"] or "").strip().casefold(), set()).add(int(r["panel_id"]))
         state = {(r["panel_id"], r["email"]): dict(r) for r in c.execute("SELECT * FROM client_ended_state")}
     rows, skipped, seen_ended, healthy = [], [], set(), set()
     floor = cfg["enabled_at"] or now
+    alive = set()     # registered users that still have service (or cannot be checked) somewhere
     for p in panels:
         pid = p["id"]
         # A cleanup run must not inspect an old snapshot just because another
@@ -12792,14 +12802,19 @@ def _cleanup_evaluate(cfg, now=None, live=False, record=False):
         # in that case; refresh_force() waits and obtains a fresh snapshot.
         if live:
             try:
-                snap = SYNC.refresh_force(pid, timeout=90.0)
-            except AttributeError:
-                snap = SYNC.refresh_now(pid)  # compatibility with older adapters
+                try:
+                    snap = SYNC.refresh_force(pid, timeout=90.0)
+                except AttributeError:
+                    snap = SYNC.refresh_now(pid)  # compatibility with older adapters
+            except TimeoutError:
+                snap = None           # one busy panel must not abort the run for all the others
         else:
             snap = SYNC.ensure(pid)
         if (not snap or snap.get("status") != "connected" or snap.get("stale")
                 or snap.get("dirty") or not snap.get("last_sync")):
             skipped.append(dict(panel_id=pid, name=p["name"]))
+            alive.update(ck for ck, ids in bound.items() if pid in ids)
+            alive.update(str(e).casefold() for e in ((snap or {}).get("clients") or {}))
             continue
         healthy.add(pid)
         for key, s in (snap.get("clients") or {}).items():
@@ -12807,17 +12822,13 @@ def _cleanup_evaluate(cfg, now=None, live=False, record=False):
             if not email:
                 continue
             ck = email.casefold()
-            row = local.get((pid, ck))
+            row = local.get(ck)
             if row is None and not cfg["include_external"]:
                 continue
+            # No fallback to the local record: after a renewal made on the panel itself the old
+            # local values would delete a user who is now unlimited.
             exp_ms = int(num(s.get("expiryTime"), 0))
-            if exp_ms <= 0 and row is not None:
-                exp_ms = int(num(row.get("expiry"), 0))
-                if 0 < exp_ms < 100_000_000_000:
-                    exp_ms *= 1000
             quota = num(s.get("total"), 0)
-            if quota <= 0 and row is not None:
-                quota = num(row.get("volume"), 0) * GB
             used = num(s.get("up"), 0) + num(s.get("down"), 0)
             reasons = []
             if cfg["expired"] and exp_ms > 0 and exp_ms / 1000 < now:
@@ -12825,6 +12836,8 @@ def _cleanup_evaluate(cfg, now=None, live=False, record=False):
             if cfg["exhausted"] and quota > 0 and used >= quota:
                 reasons.append("exhausted")
             if not reasons:
+                if row is not None:
+                    alive.add(ck)
                 continue
             seen_ended.add((pid, ck))
             st = state.get((pid, ck))
@@ -12849,25 +12862,71 @@ def _cleanup_evaluate(cfg, now=None, live=False, record=False):
             for (pid, ck) in state:
                 if pid in healthy and (pid, ck) not in seen_ended:
                     c.execute("DELETE FROM client_ended_state WHERE panel_id=? AND email=?", (pid, ck))
+    rows = [r for r in rows if r["external"] or r["email"].casefold() not in alive]
+    latest = {}       # one user on several panels becomes due when the last panel is due
+    for r in rows:
+        if not r["external"]:
+            ck = r["email"].casefold()
+            latest[ck] = max(latest.get(ck, 0), r["delete_at"])
+    for r in rows:
+        if not r["external"]:
+            r["delete_at"] = latest[r["email"].casefold()]
+            r["due"] = r["delete_at"] <= now
     rows.sort(key=lambda r: (r["delete_at"], r["email"].casefold()))
     return rows, skipped
 
 
 def _cleanup_delete(r):
-    """Delete one client from 3x-ui and AMPanel. Raises on failure (nothing is dropped locally then)."""
+    """Delete one client from one panel (3x-ui or PasarGuard). Raises on failure.
+
+    Only that panel's local data is removed; the user record is handled by _cleanup_delete_user."""
     p = panel_row(r["panel_id"])
     if not p:
         raise XErr("پنل پیدا نشد")
+    pid, email = p["id"], r["email"]
     with db() as c:
         row = c.execute("SELECT inbound,uid FROM clients WHERE panel_id=? AND lower(email)=lower(?)",
-                        (r["panel_id"], r["email"])).fetchone()
-    ib = row["inbound"] if row and row["inbound"] else r.get("inbound")
-    uid = row["uid"] if row and row["uid"] else r.get("uid")
-    _del_client_remote(p, r["email"], ib, uid)
-    IBC.pop(p["id"], None); CLC.pop(p["id"], None); _snap_dirty(p["id"])
+                        (pid, email)).fetchone()
+        binding = c.execute("SELECT remote_id FROM client_panel_bindings WHERE panel_id=? AND lower(email)=lower(?)",
+                            (pid, email)).fetchone()
+    if str(p.get("ptype") or "xui").strip().lower() == "pasarguard":
+        _delete_on_panel(pid, email, remote_id=(binding["remote_id"] if binding else "") or "")
+    else:
+        ib = row["inbound"] if row and row["inbound"] else r.get("inbound")
+        uid = row["uid"] if row and row["uid"] else r.get("uid")
+        _del_client_remote(p, email, ib, uid)
+    IBC.pop(pid, None); CLC.pop(pid, None); _snap_dirty(pid)
     with db() as c:
-        c.execute("DELETE FROM clients WHERE panel_id=? AND lower(email)=lower(?)", (r["panel_id"], r["email"]))
-        c.execute("DELETE FROM client_ended_state WHERE panel_id=? AND email=?", (r["panel_id"], r["email"].casefold()))
+        for t in ("client_panel_bindings", "client_resource_bindings", "client_usage_snapshots",
+                  "admin_usage_state", "external_client_coefficients", "client_ended_state"):
+            c.execute(f"DELETE FROM {t} WHERE panel_id=? AND lower(email)=lower(?)", (pid, email))
+
+
+def _cleanup_delete_user(group):
+    """Delete one user from every panel in ``group``. Raises if any panel failed.
+
+    The AMPanel record is removed only when all panels succeeded; otherwise it stays (pointing at
+    a panel that still has the user) so the next run retries."""
+    email, errors, failed = group[0]["email"], [], []
+    for r in group:
+        try:
+            _cleanup_delete(r)
+        except Exception as exc:
+            errors.append(f"{r['panel']}: {str(exc)[:120]}")
+            failed.append(r)
+    if not group[0]["external"]:
+        with db() as c:
+            if not failed:
+                c.execute("DELETE FROM clients WHERE lower(email)=lower(?)", (email,))
+                for t in ("client_panel_bindings", "client_resource_bindings", "client_usage_snapshots"):
+                    c.execute(f"DELETE FROM {t} WHERE lower(email)=lower(?)", (email,))
+            else:
+                row = c.execute("SELECT panel_id FROM clients WHERE lower(email)=lower(?)", (email,)).fetchone()
+                if row and row["panel_id"] not in {r["panel_id"] for r in failed}:
+                    c.execute("UPDATE clients SET panel_id=?,inbound=?,inbounds=NULL WHERE lower(email)=lower(?)",
+                              (failed[0]["panel_id"], int(num(failed[0].get("inbound"), 0)), email))
+    if errors:
+        raise XErr("; ".join(errors))
 
 
 def _cleanup_claim_lease(seconds=600):
@@ -12899,15 +12958,27 @@ def _cleanup_run(manual=False):
                        errors=[], emails=[])
         rows, skipped = _cleanup_evaluate(cfg, now, live=True, record=True)
         summary["skipped_panels"] = len(skipped)
-        due = [r for r in rows if r["due"]]
-        summary["pending"] = len(rows) - len(due)
-        for r in due[:cfg["max_per_run"]]:
+        users = {}
+        for r in rows:
+            key = (r["panel_id"] if r["external"] else 0, r["email"].casefold())
+            users.setdefault(key, []).append(r)
+        due = [g for g in users.values() if g[0]["due"]]
+        summary["pending"] = len(users) - len(due)
+        # max_per_run limits successful deletions: users that keep failing must not occupy the
+        # head of the queue forever. The deadline keeps a pass inside the 600s lease.
+        deadline, tried = time.monotonic() + 300, 0
+        for group in due:
+            if summary["deleted"] >= cfg["max_per_run"] or time.monotonic() > deadline:
+                break
+            tried += 1
+            r = group[0]
+            panels = ",".join(x["panel"] for x in group)
             try:
-                _cleanup_delete(r)
+                _cleanup_delete_user(group)
                 summary["deleted"] += 1
                 if len(summary["emails"]) < 20:
                     summary["emails"].append(r["email"])
-                _audit_system("client_auto_delete", f"{r['email']} @ {r['panel']}",
+                _audit_system("client_auto_delete", f"{r['email']} @ {panels}",
                               detail=f"reason={r['reason']} days={cfg['days']}")
             except Exception as exc:
                 summary["failed"] += 1
@@ -12918,7 +12989,7 @@ def _cleanup_run(manual=False):
                     _audit_system("client_auto_delete", r["email"], ok=False, detail=str(exc)[:200])
                 except Exception:
                     pass
-        summary["pending"] += max(0, len(due) - cfg["max_per_run"])
+        summary["pending"] += len(due) - tried
         _setting_set({"auto_cleanup_last": json.dumps(summary, ensure_ascii=False)})
         if summary["deleted"] or summary["failed"]:
             log.info("auto-cleanup deleted=%s failed=%s pending=%s", summary["deleted"], summary["failed"], summary["pending"])
