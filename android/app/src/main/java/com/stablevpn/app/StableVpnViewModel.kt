@@ -5,6 +5,9 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,6 +19,8 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
 
+private const val ORDER_POLL_INTERVAL_MS = 15_000L
+private const val FAILED_ORDER_POLL_INTERVAL_MS = 60_000L
 
 /** Fixed StableVPN customer API endpoint; users do not need to configure panel URLs. */
 const val DEFAULT_STABLEVPN_BASE_URL = "https://am.azhdarshop.ir:2061/ufuouyg729tfouyg/"
@@ -53,6 +58,7 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
     val ui: StateFlow<UiState> = state.asStateFlow()
 
     private var attempt: CheckoutAttempt? = null
+    private var pollJob: Job? = null
     private var pendingPlan: Plan? = null
 
     init {
@@ -88,12 +94,24 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             state.update { it.copy(busy = true, service = Load.Loading, orders = Load.Loading) }
             try {
-                val subscription = repository.loadSubscription(url)
+                // Load order state first, then subscription, so a just-approved purchase
+                // is reflected in the next subscription read.
                 val orders = repository.loadOrders(url)
-                val cards = repository.loadCards(url)
+                val subscription = repository.loadSubscription(url)
                 state.update {
-                    it.copy(service = Load.Ready(subscription), orders = Load.Ready(orders), cards = cards)
+                    it.copy(service = Load.Ready(subscription), orders = Load.Ready(orders))
                 }
+                // Cards are optional for synchronization; a temporary card endpoint failure
+                // must not prevent order polling or refreshing subscription data.
+                try {
+                    val cards = repository.loadCards(url)
+                    state.update { it.copy(cards = cards) }
+                } catch (e: SessionExpiredException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Preserve last known card data.
+                }
+                schedulePolling()
             } catch (e: SessionExpiredException) {
                 expireSession()
             } catch (e: Exception) {
@@ -102,6 +120,47 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
             } finally {
                 state.update { it.copy(busy = false) }
             }
+        }
+    }
+
+    /**
+     * Refresh order/subscription state while an order can still be approved or recovered.
+     * Failed orders are checked less frequently. Polling is silent and never changes screen loading.
+     */
+    private fun schedulePolling() {
+        val orders = (state.value.orders as? Load.Ready<List<CustomerOrder>>)?.value.orEmpty()
+        val actionable = setOf("pending", "provisioning", "failed")
+        if (orders.none { it.status.lowercase() in actionable }) {
+            pollJob?.cancel()
+            pollJob = null
+            return
+        }
+        if (pollJob?.isActive == true) return
+        pollJob = viewModelScope.launch {
+            var nextDelay = ORDER_POLL_INTERVAL_MS
+            while (isActive) {
+                delay(nextDelay)
+                val url = state.value.serverUrl.trim()
+                if (!repository.hasSession() || !url.startsWith("https://")) break
+                try {
+                    val freshOrders = repository.loadOrders(url)
+                    val freshSubscription = repository.loadSubscription(url)
+                    state.update {
+                        it.copy(orders = Load.Ready(freshOrders), service = Load.Ready(freshSubscription))
+                    }
+                    if (freshOrders.none { it.status.lowercase() in actionable }) break
+                    val activeProvisioning = freshOrders.any {
+                        it.status.lowercase() in setOf("pending", "provisioning")
+                    }
+                    nextDelay = if (activeProvisioning) ORDER_POLL_INTERVAL_MS else FAILED_ORDER_POLL_INTERVAL_MS
+                } catch (_: SessionExpiredException) {
+                    expireSession()
+                    break
+                } catch (_: Exception) {
+                    // Keep the last known state and retry on the next interval.
+                }
+            }
+            pollJob = null
         }
     }
 
@@ -132,6 +191,8 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
 
     /** Clears the session and every private screen state. The server URL is kept. */
     fun logout() {
+        pollJob?.cancel()
+        pollJob = null
         val url = state.value.serverUrl
         viewModelScope.launch {
             state.update { it.copy(busy = true) }
@@ -201,6 +262,8 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun expireSession() {
+        pollJob?.cancel()
+        pollJob = null
         repository.clearSession()
         attempt = null
         state.update {
