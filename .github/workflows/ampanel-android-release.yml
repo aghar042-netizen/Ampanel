@@ -1,4 +1,4 @@
-name: Stable VPN Android 1.0.5 Test
+name: Stable VPN Android 1.0.5 Test and Release
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: stablevpn-android-test
@@ -80,3 +80,24 @@ jobs:
           heap-size: 512M
           script: >-
             bash -euo pipefail -c 'adb wait-for-device; for i in $(seq 1 60); do if [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = "1" ]; then break; fi; sleep 2; done; test "$(adb shell getprop sys.boot_completed | tr -d "\r")" = "1"; adb install -r ./apk/app-debug.apk; adb shell pm path com.stablevpn.app; adb shell monkey -p com.stablevpn.app 1'
+
+  publish-release:
+    needs: install-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download validated APK
+        uses: actions/download-artifact@v4
+        with:
+          name: stablevpn-1.0.5-debug-apk
+          path: ./release
+      - name: Publish GitHub Release v1.0.5
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.5
+          name: Stable VPN Android v1.0.5
+          target_commitish: main
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: ./release/app-debug.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
