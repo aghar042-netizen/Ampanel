@@ -630,6 +630,14 @@ def _m21_admin_session_epoch(conn):
         conn.execute("UPDATE admins SET session_epoch=COALESCE(session_epoch,0)+1")
 
 
+def _m22_stablevpn_multi_panel_plans(conn):
+    add_column(conn, "svpn_plans", "routing_json", "TEXT NOT NULL DEFAULT '[]'")
+    conn.execute("""CREATE TABLE IF NOT EXISTS svpn_subscription_routes(
+        uid INTEGER NOT NULL, panel_id INTEGER NOT NULL, rtype TEXT NOT NULL,
+        rid TEXT NOT NULL, PRIMARY KEY(uid,panel_id,rtype,rid))""")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_svpn_subscription_routes_uid ON svpn_subscription_routes(uid)")
+
+
 MIGRATIONS = [
     (1, "baseline_v7", _m1_baseline),
     (2, "audit_context_and_indexes", _m2_audit_context_and_indexes),
@@ -652,6 +660,7 @@ MIGRATIONS = [
     (19, "stablevpn", _m_stablevpn),
     (20, "stablevpn_security_and_indexes", _m_stablevpn_security_and_indexes),
     (21, "admin_session_epoch", _m21_admin_session_epoch),
+    (22, "stablevpn_multi_panel_plans", _m22_stablevpn_multi_panel_plans),
 ]
 
 
