@@ -33,12 +33,14 @@ def test_stable_insight_migration_is_additive_and_idempotent(tmp_path):
 def test_stable_insight_migration_is_registered_as_version_13():
     entry = next(m for m in migrations.MIGRATIONS if m[0] == 13)
     assert entry[1] == "stable_insight_foundation"
-    assert migrations.MIGRATIONS[-1][0] == 21
+    assert migrations.MIGRATIONS[-1][0] == 22
 
 
 def test_stablevpn_migrations_are_registered_after_multi_panel():
-    assert migrations.MIGRATIONS[-3][0:2] == (19, "stablevpn")
-    assert migrations.MIGRATIONS[-2][0:2] == (20, "stablevpn_security_and_indexes")
+    assert migrations.MIGRATIONS[-4][0:2] == (19, "stablevpn")
+    assert migrations.MIGRATIONS[-3][0:2] == (20, "stablevpn_security_and_indexes")
+    assert migrations.MIGRATIONS[-2][0:2] == (21, "admin_session_epoch")
+    assert migrations.MIGRATIONS[-1][0:2] == (22, "stablevpn_multi_panel_plans")
 
 
 def test_unified_multi_panel_migration_creates_backup_tables_idempotently(tmp_path):
@@ -52,11 +54,11 @@ def test_unified_multi_panel_migration_creates_backup_tables_idempotently(tmp_pa
     migrations._m18_unified_multi_panel_subscriptions(conn)
 
     expected = {
-        "managed_panels", "client_panel_links", "client_panel_resources",
-        "multi_subscriptions", "multi_subscription_panels", "multi_subscription_usage_events",
-        "panel_health_checks", "panel_operation_logs", "provider_usage_snapshots",
-        "sa_admin_inbounds", "sa_admin_panels", "sa_admins", "sa_audit", "sa_clients",
-        "sa_credit_log", "sa_disabled", "sa_ledger", "sa_usage_state",
+        "managed_panels", "client_panel_links", "client_panel_resources", "multi_subscriptions",
+        "multi_subscription_panels", "multi_subscription_usage_events", "panel_health_checks",
+        "panel_operation_logs", "provider_usage_snapshots", "sa_admin_inbounds", "sa_admin_panels",
+        "sa_admins", "sa_audit", "sa_clients", "sa_credit_log", "sa_disabled", "sa_ledger",
+        "sa_usage_state",
     }
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert expected <= tables
