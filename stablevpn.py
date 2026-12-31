@@ -89,9 +89,39 @@ def create_blueprint(xp):
         return uid
 
     def client_of(uid):
-        """The user's subscription, only while its AMPanel client still exists."""
+        """Primary subscription row retained for compatibility with existing screens."""
         return one("""SELECT s.*,c.volume,c.expiry,c.sub_id FROM svpn_subscriptions s
                       JOIN clients c ON c.email=s.client AND c.panel_id=s.panel_id WHERE s.uid=?""", uid)
+
+    def plan_routes(plan):
+        try:
+            rows = json.loads(plan.get("routing_json") or "[]")
+        except (TypeError, ValueError):
+            rows = []
+        if not isinstance(rows, list) or not rows:
+            pid = int(plan["panel_id"])
+            return [{"panel_id": pid, "rtype": _resource_type(pid), "ids": [str(int(plan["inbound"]))]}]
+        return rows
+
+    def subscription_routes(uid, fallback=None):
+        rows = many("SELECT panel_id,rtype,rid FROM svpn_subscription_routes WHERE uid=? ORDER BY panel_id,rtype,rid", uid)
+        if rows:
+            grouped = {}
+            for row in rows:
+                key = (int(row["panel_id"]), str(row["rtype"]))
+                grouped.setdefault(key, []).append(str(row["rid"]))
+            return [{"panel_id": k[0], "rtype": k[1], "ids": v} for k, v in grouped.items()]
+        if fallback:
+            pid = int(fallback["panel_id"])
+            return [{"panel_id": pid, "rtype": _resource_type(pid), "ids": [str(int(fallback["inbound"]))]}]
+        return []
+
+    def store_subscription_routes(uid, routes):
+        run("DELETE FROM svpn_subscription_routes WHERE uid=?", uid)
+        for route in routes:
+            for rid in route["ids"]:
+                run("INSERT OR IGNORE INTO svpn_subscription_routes(uid,panel_id,rtype,rid) VALUES(?,?,?,?)",
+                    uid, int(route["panel_id"]), str(route["rtype"]), str(rid))
 
     @bp.after_request
     def cors(res):
@@ -186,7 +216,15 @@ def create_blueprint(xp):
         supplied = request.headers.get("Authorization")
         s = client_of(user()) if supplied else None
         rows = many("SELECT * FROM svpn_plans WHERE active=1 AND deleted=0 ORDER BY sort,id")
-        ok = lambda p: (p["kind"] != "new" and p["panel_id"] == s["panel_id"] and p["inbound"] == s["inbound"]) if s else p["kind"] != "renew"
+        current_routes = subscription_routes(s["uid"], s) if s else []
+        def ok(p):
+            if not s:
+                return p["kind"] != "renew"
+            if p["kind"] == "new":
+                return False
+            wanted = sorted((int(x["panel_id"]), str(x["rtype"]), tuple(sorted(map(str, x["ids"])))) for x in current_routes)
+            offered = sorted((int(x["panel_id"]), str(x["rtype"]), tuple(sorted(map(str, x["ids"])))) for x in plan_routes(p))
+            return wanted == offered
         keys = ("id", "title", "description", "price", "gb", "days")
         return jsonify([{k: p[k] for k in keys} for p in rows if ok(p)])
 
@@ -220,9 +258,14 @@ def create_blueprint(xp):
             return jsonify(id=old["id"])
         s = client_of(uid)
         p = one("SELECT * FROM svpn_plans WHERE id=? AND active=1 AND deleted=0", d.get("plan_id"))
-        if not p or (p["kind"] == "new" if s else p["kind"] == "renew") or (
-                s and (p["panel_id"], p["inbound"]) != (s["panel_id"], s["inbound"])):
+        if not p or (p["kind"] == "new" if s else p["kind"] == "renew"):
             raise Fail("این پلن در دسترس نیست")
+        if s:
+            current_routes = subscription_routes(uid, s)
+            wanted = sorted((int(x["panel_id"]), str(x["rtype"]), tuple(sorted(map(str, x["ids"])))) for x in current_routes)
+            offered = sorted((int(x["panel_id"]), str(x["rtype"]), tuple(sorted(map(str, x["ids"])))) for x in plan_routes(p))
+            if wanted != offered:
+                raise Fail("این پلن با مسیرهای سرویس فعلی شما مطابقت ندارد")
         f = request.files.get("receipt")
         data = f.read(5_000_001) if f else b""
         ext = next((e for m, e in MAGIC.items() if data.startswith(m)), None)
@@ -348,93 +391,96 @@ def create_blueprint(xp):
         return remote
 
     def provision(o):
-        p, s = json.loads(o["plan"]), client_of(o["uid"])
+        p, sub = json.loads(o["plan"]), client_of(o["uid"])
         if o["kind"] == "new":
             email = o["client"] or f"svpn{o['id']}_{secrets.token_hex(3)}"
-            panel, inbound, want = int(p["panel_id"]), int(p["inbound"]), float(p["gb"])
+            want = float(p["gb"])
+            routes = plan_routes(p)
+            assignments = [{"panel_id": int(r["panel_id"]), "rtype": str(r["rtype"]),
+                            "ids": sorted({str(x) for x in r["ids"]})} for r in routes]
             run("UPDATE svpn_orders SET client=? WHERE id=?", email, o["id"])
-            remote = remote_user(panel, email)
-            local = one("SELECT email,panel_id,volume,expiry,coef FROM clients WHERE email=? AND panel_id=?", email, panel)
-            rtype = _resource_type(panel)
-            binding = one("SELECT rid FROM client_resource_bindings WHERE email=? AND panel_id=? AND rtype=? AND rid=?",
-                          email, panel, rtype, str(inbound))
-            if remote:
-                # A remote-only account is not a completed AMPanel subscription.
-                # Never mark the payment approved unless the local account and resource
-                # binding exist and match; otherwise an admin must reconcile it safely.
-                if not local or not binding:
-                    raise Fail("کاربر در پنل مقصد وجود دارد اما اتصال محلی AMPanel کامل نیست؛ بازیابی دستی لازم است", 409)
-            else:
-                result = amp(xp.clients_add, dict(
-                    name=email, panel=panel, volume=want, days=int(p["days"]),
-                    assignments=[{"panel_id": panel, "rtype": rtype, "ids": [str(inbound)]}]
-                ))
+            complete, locals_by_panel = True, {}
+            for route in assignments:
+                pid = int(route["panel_id"])
+                local = one("SELECT email,panel_id,volume,expiry,coef FROM clients WHERE email=? AND panel_id=?", email, pid)
+                locals_by_panel[pid] = local
+                if not local:
+                    complete = False
+                else:
+                    for rid in route["ids"]:
+                        if not one("SELECT 1 FROM client_resource_bindings WHERE email=? AND panel_id=? AND rtype=? AND rid=?",
+                                   email, pid, route["rtype"], rid):
+                            complete = False
+            if not complete:
+                if any(locals_by_panel.values()):
+                    raise Fail("ساخت چندپنلی به‌صورت ناقص ثبت شده؛ برای جلوگیری از کاربر تکراری، بررسی دستی لازم است", 409)
+                result = amp(xp.clients_add, dict(name=email, volume=want, days=int(p["days"]), assignments=assignments))
                 if not result.get("ok"):
-                    raise Fail("ساخت کاربر در AMPanel کامل نشد", 502)
-                local = one("SELECT email,panel_id,volume,expiry,coef FROM clients WHERE email=? AND panel_id=?", email, panel)
-                binding = one("SELECT rid FROM client_resource_bindings WHERE email=? AND panel_id=? AND rtype=? AND rid=?",
-                              email, panel, rtype, str(inbound))
-                if not local or not binding:
-                    raise Fail("کاربر در پنل ساخته شد اما ثبت اتصال محلی AMPanel کامل نشد؛ بازیابی لازم است", 502)
-            coef = float((local or {}).get("coef") or 1)
-            if not math.isfinite(coef) or coef <= 0:
-                raise Fail("ضریب حجم کاربر در AMPanel نامعتبر است", 502)
-            expected_bytes = int((want / coef) * GB)
-            expected_expiry = int(local.get("expiry") or 0)
-            if remote and (abs(int(remote.get("total") or 0) - expected_bytes) > 1024 ** 2
-                           or abs(int(remote.get("expire_ms") or 0) - expected_expiry) > 2000
-                           or remote.get("enabled") is False):
-                # The remote create may have succeeded while a previous request
-                # timed out. With a matching local binding, reconcile it to the
-                # exact stored target instead of creating a duplicate or falsely
-                # marking the order complete.
-                xp.PM.provider(panel).update_user(
-                    email, remote.get("remote_id") or "", quota_bytes=expected_bytes,
-                    expire_ms=expected_expiry, status="active", group_ids=[inbound])
-            remote = _verify_remote(panel, email, expected_bytes, expected_expiry)
-            run("""UPDATE client_panel_bindings SET remote_id=?,remote_sub_token=COALESCE(NULLIF(?,''),remote_sub_token),
-                    status='synced',error='',synced_at=? WHERE email=? AND panel_id=?""",
-                str(remote.get("remote_id") or email), str(remote.get("sub_token") or ""),
-                int(time.time()), email, panel)
+                    raise Fail("ساخت کاربر روی همه پنل‌های انتخاب‌شده کامل نشد", 502)
+            for route in assignments:
+                pid = int(route["panel_id"])
+                local = one("SELECT email,panel_id,volume,expiry,coef FROM clients WHERE email=? AND panel_id=?", email, pid)
+                if not local:
+                    raise Fail(f"رکورد کاربر در پنل {pid} ثبت نشده است", 502)
+                for rid in route["ids"]:
+                    if not one("SELECT 1 FROM client_resource_bindings WHERE email=? AND panel_id=? AND rtype=? AND rid=?",
+                               email, pid, route["rtype"], rid):
+                        raise Fail(f"اتصال منبع {rid} در پنل {pid} ثبت نشده است", 502)
+                coef = float(local.get("coef") or 1)
+                if not math.isfinite(coef) or coef <= 0:
+                    raise Fail("ضریب حجم کاربر در AMPanel نامعتبر است", 502)
+                expected_bytes, expected_expiry = int((want / coef) * GB), int(local.get("expiry") or 0)
+                remote = _verify_remote(pid, email, expected_bytes, expected_expiry)
+                if abs(int(remote.get("total") or 0) - expected_bytes) > 1024 ** 2 or abs(int(remote.get("expire_ms") or 0) - expected_expiry) > 2000 or remote.get("enabled") is False:
+                    xp.PM.provider(pid).update_user(email, remote.get("remote_id") or "",
+                        quota_bytes=expected_bytes, expire_ms=expected_expiry, status="active",
+                        group_ids=[int(x) for x in route["ids"]])
+                    remote = _verify_remote(pid, email, expected_bytes, expected_expiry)
+                run("""UPDATE client_panel_bindings SET remote_id=?,remote_sub_token=COALESCE(NULLIF(?,''),remote_sub_token),
+                        status='synced',error='',synced_at=? WHERE email=? AND panel_id=?""",
+                    str(remote.get("remote_id") or email), str(remote.get("sub_token") or ""),
+                    int(time.time()), email, pid)
+            first = assignments[0]
+            panel, inbound = int(first["panel_id"]), int(first["ids"][0])
         else:
-            if not s:
+            if not sub:
                 raise Fail("سرویس قبلی دیگر وجود ندارد؛ سفارش را رد کنید", 409)
-            email, panel, inbound = s["client"], int(s["panel_id"]), int(s["inbound"])
-            if o["target_gb"] is None:  # Persist absolute targets before touching a provider.
-                o["target_gb"] = float(s["volume"]) + float(p["gb"])
-                o["target_exp"] = int(max(time.time() * 1000, int(s["expiry"] or 0)) + int(p["days"]) * DAY)
+            email = sub["client"]
+            routes = subscription_routes(o["uid"], sub)
+            if o["target_gb"] is None:
+                o["target_gb"] = float(sub["volume"]) + float(p["gb"])
+                o["target_exp"] = int(max(time.time() * 1000, int(sub["expiry"] or 0)) + int(p["days"]) * DAY)
                 run("UPDATE svpn_orders SET target_gb=?,target_exp=?,client=? WHERE id=?",
                     o["target_gb"], o["target_exp"], email, o["id"])
             want = float(o["target_gb"])
-            local = one("SELECT email,panel_id,volume,expiry,coef FROM clients WHERE email=? AND panel_id=?", email, panel)
-            if not local:
-                raise Fail("رکورد سرویس در AMPanel پیدا نشد؛ تمدید متوقف شد تا حساب تکراری ساخته نشود", 409)
-            rtype = _resource_type(panel)
-            resources = many("SELECT rid FROM client_resource_bindings WHERE email=? AND panel_id=? AND rtype=?",
-                             email, panel, rtype)
-            group_ids = [int(x["rid"]) for x in resources if str(x["rid"]).isdigit()] or [inbound]
-            coef = float(local.get("coef") or 1)
-            if not math.isfinite(coef) or coef <= 0:
-                raise Fail("ضریب حجم کاربر در AMPanel نامعتبر است", 502)
-            expected_bytes = int((want / coef) * GB)
-            before = remote_user(panel, email)
-            if not before:
-                raise Fail("کاربر قبلی در پنل مقصد پیدا نشد؛ برای جلوگیری از ساخت اشتباهی، تمدید متوقف شد", 409)
-            provider = xp.PM.provider(panel)
-            provider.update_user(email, before.get("remote_id") or "", quota_bytes=expected_bytes,
-                                 expire_ms=int(o["target_exp"]), status="active", group_ids=group_ids)
-            verified = _verify_remote(panel, email, expected_bytes, int(o["target_exp"]))
-            run("""UPDATE client_panel_bindings SET remote_id=?,remote_sub_token=COALESCE(NULLIF(?,''),remote_sub_token),
-                    status='synced',error='',synced_at=? WHERE email=? AND panel_id=?""",
-                str(verified.get("remote_id") or email), str(verified.get("sub_token") or ""),
-                int(time.time()), email, panel)
-            changed = run("UPDATE clients SET volume=?,expiry=? WHERE email=? AND panel_id=?",
-                          want, int(o["target_exp"]), email, panel)[1]
-            if not changed:
-                raise Fail("سرویس در پنل تمدید شد اما ثبت اطلاعات در AMPanel انجام نشد؛ سفارش را دوباره بررسی کنید", 502)
+            for route in routes:
+                pid = int(route["panel_id"])
+                local = one("SELECT email,panel_id,volume,expiry,coef FROM clients WHERE email=? AND panel_id=?", email, pid)
+                if not local:
+                    raise Fail(f"رکورد سرویس در پنل {pid} پیدا نشد؛ تمدید متوقف شد", 409)
+                coef = float(local.get("coef") or 1)
+                if not math.isfinite(coef) or coef <= 0:
+                    raise Fail("ضریب حجم کاربر در AMPanel نامعتبر است", 502)
+                expected_bytes = int((want / coef) * GB)
+                before = remote_user(pid, email)
+                if not before:
+                    raise Fail(f"کاربر قبلی در پنل {pid} پیدا نشد؛ تمدید متوقف شد", 409)
+                xp.PM.provider(pid).update_user(email, before.get("remote_id") or "",
+                    quota_bytes=expected_bytes, expire_ms=int(o["target_exp"]), status="active",
+                    group_ids=[int(x) for x in route["ids"]])
+                verified = _verify_remote(pid, email, expected_bytes, int(o["target_exp"]))
+                run("""UPDATE client_panel_bindings SET remote_id=?,remote_sub_token=COALESCE(NULLIF(?,''),remote_sub_token),
+                        status='synced',error='',synced_at=? WHERE email=? AND panel_id=?""",
+                    str(verified.get("remote_id") or email), str(verified.get("sub_token") or ""),
+                    int(time.time()), email, pid)
+                if not run("UPDATE clients SET volume=?,expiry=? WHERE email=? AND panel_id=?",
+                           want, int(o["target_exp"]), email, pid)[1]:
+                    raise Fail(f"تمدید پنل {pid} انجام شد اما ثبت محلی ناموفق بود", 502)
+            panel, inbound = int(sub["panel_id"]), int(sub["inbound"])
         run("""INSERT INTO svpn_subscriptions(uid,client,panel_id,inbound) VALUES(?,?,?,?)
                ON CONFLICT(uid) DO UPDATE SET client=excluded.client,panel_id=excluded.panel_id,inbound=excluded.inbound""",
             o["uid"], email, panel, inbound)
+        store_subscription_routes(o["uid"], routes)
 
     @bp.post(ADM + "/orders/<int:oid>/approve")
     @auth(owner=True)
@@ -487,12 +533,12 @@ def create_blueprint(xp):
     def data():
         return jsonify(
             orders=many("SELECT o.*,u.username FROM svpn_orders o JOIN svpn_users u ON u.id=o.uid ORDER BY o.id DESC LIMIT 500"),
-            plans=many("SELECT * FROM svpn_plans WHERE deleted=0 ORDER BY sort,id"),
+            plans=[dict(p, routing=plan_routes(p)) for p in many("SELECT * FROM svpn_plans WHERE deleted=0 ORDER BY sort,id")],
             users=many("""SELECT u.id,u.username,u.active,s.client,s.panel_id,s.inbound,c.volume,c.expiry
                 FROM svpn_users u LEFT JOIN svpn_subscriptions s ON s.uid=u.id
                 LEFT JOIN clients c ON c.email=s.client AND c.panel_id=s.panel_id
                 WHERE u.username IS NOT NULL OR s.client IS NOT NULL ORDER BY u.id DESC LIMIT 500"""),
-            panels=many("SELECT id,name FROM panels"),
+            panels=many("SELECT id,name,ptype,enabled FROM panels"),
             settings=one("SELECT * FROM svpn_settings WHERE id=1") or {})
 
     @bp.post(ADM + "/plans")
@@ -500,29 +546,65 @@ def create_blueprint(xp):
     def save_plan():
         d = body()
         try:
-            v = [str(d["title"]).strip(), str(d.get("description", ""))[:300], int(d["price"]), float(d["gb"]),
-                 int(d["days"]), str(d.get("kind", "both")), int(d["panel_id"]), int(d["inbound"]),
-                 int(bool(int(d.get("active", 1)))), int(d.get("sort") or 0), int(bool(int(d.get("deleted") or 0)))]
+            base = [str(d["title"]).strip(), str(d.get("description", ""))[:300], int(d["price"]), float(d["gb"]),
+                    int(d["days"]), str(d.get("kind", "both")),
+                    int(bool(int(d.get("active", 1)))), int(d.get("sort") or 0),
+                    int(bool(int(d.get("deleted") or 0)))]
         except (KeyError, TypeError, ValueError):
             raise Fail("فیلدهای پلن کامل نیست")
-        panel = xp.panel_row(v[6])
-        if not v[0] or v[2] <= 0 or not 0 < v[3] <= 1e6 or not 0 < v[4] <= 3650 or v[5] not in ("new", "renew", "both") or not panel:
+        if not base[0] or base[2] <= 0 or not 0 < base[3] <= 1e6 or not 0 < base[4] <= 3650 or base[5] not in ("new", "renew", "both"):
             raise Fail("مقدار پلن نامعتبر است")
-        try:
-            _provider = xp.PM.provider(v[6])
-            _resources, _ = _provider.list_resources(fresh=True)
-            available = {int(i.get("rid")) for i in _resources
-                         if isinstance(i, dict) and i.get("enabled", True) and i.get("rtype") in ("inbound", "group")}
-        except Exception:
-            raise Fail("دریافت اینباندهای پنل ممکن نشد؛ پلن ذخیره نشد", 502)
-        if v[7] not in available:
-            raise Fail("اینباند انتخاب‌شده وجود ندارد یا غیرفعال است", 400)
-        cols = "title,description,price,gb,days,kind,panel_id,inbound,active,sort,deleted"
-        if d.get("id"):
-            run("UPDATE svpn_plans SET " + ",".join(k + "=?" for k in cols.split(",")) + " WHERE id=?", *v, int(d["id"]))
+        routes = []
+        if isinstance(d.get("routing"), list):
+            for item in d["routing"]:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    pid = int(item.get("panel_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                panel = xp.panel_row(pid)
+                if not panel or not int(panel.get("enabled", 1)):
+                    raise Fail(f"پنل {pid} پیدا نشد یا غیرفعال است")
+                try:
+                    resources, _ = xp.PM.provider(pid).list_resources(fresh=True)
+                except Exception:
+                    raise Fail(f"دریافت منابع پنل {pid} ناموفق بود", 502)
+                available = {str(x.get("rid")): str(x.get("rtype") or "") for x in resources
+                             if isinstance(x, dict) and x.get("enabled", True) and x.get("rtype") in ("inbound", "group")}
+                rtype = "group" if str(panel.get("ptype") or "").lower() == "pasarguard" else "inbound"
+                ids = sorted({str(x).strip() for x in (item.get("ids") or []) if str(x).strip()})
+                if not ids or any(available.get(x) != rtype for x in ids):
+                    raise Fail(f"منابع انتخاب‌شده برای پنل {pid} معتبر نیستند")
+                routes.append({"panel_id": pid, "rtype": rtype, "ids": ids})
         else:
-            run(f"INSERT INTO svpn_plans({cols}) VALUES({','.join('?' * 11)})", *v)
-        xp.audit("svpn_plan", v[0])
+            try:
+                pid, rid = int(d["panel_id"]), str(int(d["inbound"]))
+            except (KeyError, TypeError, ValueError):
+                raise Fail("حداقل یک پنل و منبع باید انتخاب شود")
+            panel = xp.panel_row(pid)
+            if not panel or not int(panel.get("enabled", 1)):
+                raise Fail("پنل انتخاب‌شده پیدا نشد یا غیرفعال است")
+            routes = [{"panel_id": pid, "rtype": _resource_type(pid), "ids": [rid]}]
+        if not routes or len(routes) > 10 or len({x["panel_id"] for x in routes}) != len(routes):
+            raise Fail("حداقل یک پنل و حداکثر ۱۰ پنل متفاوت انتخاب کنید")
+        first = routes[0]
+        v = base[:6] + [int(first["panel_id"]), int(first["ids"][0])] + base[6:]
+        cols = "title,description,price,gb,days,kind,panel_id,inbound,active,sort,deleted,routing_json"
+        values = v + [json.dumps(routes, ensure_ascii=False)]
+        if d.get("id"):
+            run("UPDATE svpn_plans SET " + ",".join(k + "=?" for k in cols.split(",")) + " WHERE id=?", *values, int(d["id"]))
+        else:
+            run(f"INSERT INTO svpn_plans({cols}) VALUES({','.join('?' * 12)})", *values)
+        xp.audit("svpn_plan", base[0])
+        return jsonify(ok=1)
+
+    @bp.post(ADM + "/plans/<int:pid>/delete")
+    @auth(owner=True)
+    def delete_plan(pid):
+        if not run("UPDATE svpn_plans SET deleted=1,active=0 WHERE id=? AND deleted=0", pid)[1]:
+            raise Fail("پلن پیدا نشد یا قبلاً حذف شده است", 404)
+        xp.audit("svpn_plan_delete", pid)
         return jsonify(ok=1)
 
     @bp.post(ADM + "/settings")
