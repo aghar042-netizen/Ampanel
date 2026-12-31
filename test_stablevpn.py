@@ -62,6 +62,9 @@ class Flow(unittest.TestCase):
                 mock.patch.object(xp.PM, "call", get):
             plan = dict(title="a", price=5, gb=10, days=30, panel_id=1, inbound=1)
             self.assertEqual(o.post(M + "/plans", json=plan).status_code, 200)
+            # Resolve the inserted plan by its actual database ID; IDs are not guaranteed to start at 1.
+            with xp.db() as c:
+                plan_id = c.execute("SELECT id FROM svpn_plans WHERE title=? AND panel_id=1 AND inbound=1 ORDER BY id DESC LIMIT 1", ("a",)).fetchone()["id"]
             # Customers can register directly without creating a temporary guest account.
             direct = xp.app.test_client()
             registered = direct.post(A + "/register", json={"username": "stable_customer", "password": "secure-pass-123"})
@@ -92,14 +95,16 @@ class Flow(unittest.TestCase):
             self.assertEqual(u.get(M + "/data", headers=guest_h).status_code, 401)
             self.assertEqual(u.get(A + "/cards", headers=guest_h).status_code, 200)
             self.assertEqual(u.post(A + "/orders", headers=guest_h,
-                                    data={"plan_id": "1", "receipt": (io.BytesIO(b"\xff\xd8\xff0"), "a.jpg")}).status_code, 403)
+                                    data={"plan_id": str(plan_id), "receipt": (io.BytesIO(b"\xff\xd8\xff0"), "a.jpg")}).status_code, 403)
             buyer = xp.app.test_client()
             h = {"Authorization": "Bearer " + buyer.post(A + "/register", json={"username": "buyer_one", "password": "buyer-pass-123"}).get_json()["token"]}
 
             def buy(key):
                 return buyer.post(A + "/orders", headers={**h, "Idempotency-Key": key},
-                              data={"plan_id": "1", "receipt": (io.BytesIO(b"\xff\xd8\xff0"), "a.jpg")})
-            first = buy("1").get_json()["id"]
+                              data={"plan_id": str(plan_id), "receipt": (io.BytesIO(b"\xff\xd8\xff0"), "a.jpg")})
+            first_response = buy("1")
+            self.assertIn(first_response.status_code, (200, 201), f"first purchase rejected: {first_response.status_code} {first_response.get_json()}")
+            first = first_response.get_json()["id"]
             # Replaying the same idempotency key returns the original order.
             self.assertEqual(buy("1").get_json()["id"], first)
             self.assertEqual(buy("2").status_code, 409)
@@ -122,7 +127,7 @@ class Flow(unittest.TestCase):
             def concurrent_buy():
                 client = xp.app.test_client()
                 response = client.post(A + "/orders", headers={**h, "Idempotency-Key": "parallel-retry"},
-                                       data={"plan_id": "1", "receipt": (io.BytesIO(b"\xff\xd8\xff0"), "a.jpg")})
+                                       data={"plan_id": str(plan_id), "receipt": (io.BytesIO(b"\xff\xd8\xff0"), "a.jpg")})
                 self.assertIn(response.status_code, (200, 201))
                 return response.get_json()["id"]
 
@@ -138,10 +143,16 @@ class Flow(unittest.TestCase):
                 c.execute("INSERT INTO panels(id,name,url,ptype) VALUES(2,'staging-pg','http://pg','pasarguard')")
             pg_plan = dict(title="pg", price=7, gb=5, days=14, panel_id=2, inbound=9, kind="both")
             self.assertEqual(o.post(M + "/plans", json=pg_plan).status_code, 200)
+            # Resolve the PasarGuard plan by its persisted ID; SQLite IDs are not guaranteed to be contiguous.
+            with xp.db() as c:
+                pg_plan_id = c.execute(
+                    "SELECT id FROM svpn_plans WHERE title=? AND panel_id=2 AND inbound=9 ORDER BY id DESC LIMIT 1",
+                    ("pg",)
+                ).fetchone()["id"]
             pg_customer = xp.app.test_client()
             pg_headers = {"Authorization": "Bearer " + pg_customer.post(A + "/register", json={"username": "pg_buyer", "password": "pg-buyer-pass-123"}).get_json()["token"]}
             pg_order = pg_customer.post(A + "/orders", headers={**pg_headers, "Idempotency-Key": "pg-new"},
-                                        data={"plan_id": "2", "receipt": (io.BytesIO(b"\xff\xd8\xff0"), "p.jpg")})
+                                        data={"plan_id": str(pg_plan_id), "receipt": (io.BytesIO(b"\xff\xd8\xff0"), "p.jpg")})
             self.assertEqual(pg_order.status_code, 201)
             pg_oid = pg_order.get_json()["id"]
             self.assertEqual(o.post(f"{M}/orders/{pg_oid}/approve", json={}).status_code, 200)
@@ -150,7 +161,7 @@ class Flow(unittest.TestCase):
             with xp.db() as c:
                 pg_email = c.execute("SELECT client FROM svpn_subscriptions WHERE panel_id=2").fetchone()["client"]
             pg_order2 = pg_customer.post(A + "/orders", headers={**pg_headers, "Idempotency-Key": "pg-renew"},
-                                         data={"plan_id": "2", "receipt": (io.BytesIO(b"\xff\xd8\xff1"), "p2.jpg")})
+                                         data={"plan_id": str(pg_plan_id), "receipt": (io.BytesIO(b"\xff\xd8\xff1"), "p2.jpg")})
             self.assertEqual(pg_order2.status_code, 201)
             pg_oid2 = pg_order2.get_json()["id"]
             self.assertEqual(o.post(f"{M}/orders/{pg_oid2}/approve", json={}).status_code, 200)
