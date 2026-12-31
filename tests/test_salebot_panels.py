@@ -95,6 +95,27 @@ class SaleBotPanelsTest(unittest.TestCase):
             self.assertEqual((a["panel_id"], a["rtype"], a["ids"]), (want["panel_id"], want["rtype"], want["ids"]))
             self.bot.store("orders", [dict(o, status="approved") for o in self.bot.load("orders", [])])   # allow the next one
 
+
+    def test_one_product_can_assign_multiple_panels_and_inbounds_and_groups(self):
+        routes = [
+            dict(panel_id=2, rtype="inbound", ids=["21", "22"]),
+            dict(panel_id=2, rtype="group", ids=["23"]),
+            dict(panel_id=3, rtype="inbound", ids=["31"]),
+            dict(panel_id=3, rtype="group", ids=["32", "33"]),
+        ]
+        self.assertIsNone(self.bot.save_plans([dict(name="Multi", gb=10, days=30, price=1000, panel=routes)]))
+        saved = self.bot.plans()[0]["panel"]
+        self.assertEqual(len(self.bot.panel_rows(saved)), 4)
+        self.bot.waiting["7"] = (None, self.bot.plans()[0])
+        self.say(7, photo=[{"file_id": "receipt-multi"}])
+        oid = self.bot.load("orders", [])[-1]["id"]
+        self.bot.button("42", "ok:" + oid)
+        assignments = self.created[-1]["assignments"]
+        self.assertEqual({(x["panel_id"], x["rtype"], tuple(x["ids"])) for x in assignments}, {
+            (2, "inbound", ("21", "22")), (2, "group", ("23",)),
+            (3, "inbound", ("31",)), (3, "group", ("32", "33")),
+        })
+
     def test_half_filled_panel_is_refused_not_dropped(self):
         err = self.bot.save_plans([dict(name="A", gb=10, days=30, price=1000, panel=dict(panel_id=2, rtype="inbound", ids=[]))])
         self.assertIn("اینباند", err)

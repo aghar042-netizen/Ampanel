@@ -28,6 +28,37 @@ class ProductValidationTests(unittest.TestCase):
         self.assertEqual(self.bot.plan_list()[0]["gb"], 0)
         self.assertEqual(self.bot.plan_list()[0]["days"], 0)
 
+
+    def test_agency_product_can_override_category_with_multiple_panels_and_resource_types(self):
+        category_routes = [
+            {"panel_id": 1, "rtype": "inbound", "ids": ["11"]},
+        ]
+        product_routes = [
+            {"panel_id": 1, "rtype": "inbound", "ids": ["12", "13"]},
+            {"panel_id": 1, "rtype": "group", "ids": ["21"]},
+            {"panel_id": 2, "rtype": "inbound", "ids": ["31"]},
+        ]
+        err = self.bot.save_agency({
+            "categories": [{"id": "direct", "name": "مستقیم", "routing": category_routes}],
+            "products": [{"id": "multi", "name": "چندمسیره", "category_id": "direct",
+                          "gb": 20, "price": 1000, "days": 30, "routing": product_routes}],
+        })
+        self.assertIsNone(err)
+        product = self.bot.load("agency_products", [])[0]
+        self.assertEqual(len(product["routing"]), 3)
+        self.assertEqual(self.bot.agency_product_allowed(product), ["1:12", "1:13", "1:g21", "2:31"])
+
+    def test_agency_product_without_override_inherits_category_route(self):
+        err = self.bot.save_agency({
+            "categories": [{"id": "direct", "name": "مستقیم", "routing": [
+                {"panel_id": 4, "rtype": "group", "ids": ["40"]}]}],
+            "products": [{"id": "inherit", "name": "قدیمی", "category_id": "direct",
+                          "gb": 5, "price": 500, "days": 10}],
+        })
+        self.assertIsNone(err)
+        product = self.bot.load("agency_products", [])[0]
+        self.assertEqual(self.bot.agency_product_allowed(product), ["4:g40"])
+
     def test_rejects_more_than_twenty_products(self):
         err = self.bot.save_plans([{"pid": f"p{i}", "gb": 1, "days": 1, "price": 1} for i in range(21)])
         self.assertIn("۲۰", err)

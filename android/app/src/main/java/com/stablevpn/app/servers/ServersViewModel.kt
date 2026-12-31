@@ -4,7 +4,8 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -140,24 +141,41 @@ class ServersViewModel(application: Application) : AndroidViewModel(application)
         else state.update { it.copy(selectedServerId = serverId) }
     }
 
-    /** Measures every server in the current filter in parallel and updates each result as it arrives. */
+    /** Measures real Xray-core URL delay through each proxy, sequentially using a temporary VPN tunnel. */
     fun testPings() {
         val servers = state.value.visibleServers
         if (servers.isEmpty()) {
             postNotice("سروری برای تست پینگ وجود ندارد.")
             return
         }
+        if (state.value.connection != ConnectionState.DISCONNECTED) {
+            postNotice("برای تست تأخیر واقعی، ابتدا اتصال VPN را قطع کنید.")
+            return
+        }
         viewModelScope.launch {
             state.update { it.copy(testing = true) }
-            coroutineScope {
-                servers.map { server ->
-                    async {
-                        val ms = TcpPing.measure(server.host, server.port)
-                        state.update { it.copy(pings = it.pings + (server.id to ms)) }
+            try {
+                for (server in servers) {
+                    val result = kotlinx.coroutines.coroutineScope {
+                        val waitForResult = async {
+                            withTimeoutOrNull(18_000) {
+                                TunnelState.pingResults.first { it.first == server.id }.second
+                            }
+                        }
+                        try {
+                            XrayVpnService.startTest(getApplication(), server.raw, server.id, server.name)
+                            waitForResult.await()
+                        } catch (e: Exception) {
+                            null
+                        }
                     }
-                }.forEach { it.await() }
+                    state.update { it.copy(pings = it.pings + (server.id to result)) }
+                    // Give Android a moment to release the temporary TUN before the next test.
+                    kotlinx.coroutines.delay(350)
+                }
+            } finally {
+                state.update { it.copy(testing = false) }
             }
-            state.update { it.copy(testing = false) }
         }
     }
 

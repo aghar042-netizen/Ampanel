@@ -14,7 +14,6 @@ import androidx.compose.ui.unit.dp
 @Composable
 fun AccountScreen(
     loggedIn: Boolean,
-    serverUrl: String,
     busy: Boolean,
     onSignIn: () -> Unit,
     onLogout: () -> Unit
@@ -23,7 +22,7 @@ fun AccountScreen(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        ScreenTitle("حساب کاربری", "مدیریت ورود، خروج و اطلاعات سرور")
+        ScreenTitle("حساب کاربری", "مدیریت وضعیت و دسترسی حساب")
         if (!loggedIn) {
             LoginRequiredBlock(title = "حساب کاربری ندارید؟", onSignIn = onSignIn)
             return@Column
@@ -31,7 +30,6 @@ fun AccountScreen(
         SectionCard {
             Text("وضعیت", style = MaterialTheme.typography.titleMedium, color = Brand.Navy)
             KeyValue("ورود", "حساب شما فعال است")
-            KeyValue("سرور", serverUrl.ifBlank { "تنظیم نشده" })
         }
         SectionCard {
             Text("کیف پول", style = MaterialTheme.typography.titleMedium, color = Brand.Navy)

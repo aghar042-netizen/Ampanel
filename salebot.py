@@ -862,11 +862,20 @@ class SaleBot(AdminBot):
         return [p for p in rows if isinstance(p, dict) and p.get("active", True) and str(p.get("category_id") or p.get("type") or "direct") in active_categories][:100]
 
     def agency_routing(self, category_id):
-        """Return the immutable resource route for one administrator-defined category."""
+        """Return the default route for an administrator-defined category."""
         category = self.agency_category(category_id)
         if not category:
             return []
         return self.panel_rows(category.get("routing", []))
+
+    def agency_product_routing(self, product):
+        """Product route overrides category routing; old products inherit the category route."""
+        if not isinstance(product, dict):
+            return []
+        selected = product.get("routing")
+        if isinstance(selected, list) and selected:
+            return self.panel_rows(selected)
+        return self.agency_routing(product.get("category_id") or product.get("type"))
 
     def agency_allowed(self, category_id):
         """Convert category-specific inbound/group selections to admins.allowed keys."""
@@ -878,6 +887,17 @@ class SaleBot(AdminBot):
             for rid in row.get("ids") or []:
                 rid = str(rid).strip()
                 if rid.isdigit():
+                    allowed.append(f"{pid}:g{rid}" if rtype == "group" else f"{pid}:{rid}")
+        return sorted(set(allowed))
+
+    def agency_product_allowed(self, product):
+        allowed = []
+        for row in self.agency_product_routing(product):
+            pid = int(row.get("panel_id") or 0)
+            rtype = "group" if row.get("rtype") == "group" else "inbound"
+            for rid in row.get("ids") or []:
+                rid = str(rid).strip()
+                if pid > 0 and rid.isdigit():
                     allowed.append(f"{pid}:g{rid}" if rtype == "group" else f"{pid}:{rid}")
         return sorted(set(allowed))
 
@@ -910,12 +930,14 @@ class SaleBot(AdminBot):
                 return f"برای هر پنل دسته «{name}» حداقل یک اینباند/گروه انتخاب کنید"
             normalized = self.panel_ok(selected)
             route_rows = [r for r in self.panel_rows(normalized) if r.get("panel_id")]
-            seen_panels = set()
+            seen_routes = set()
             for rr in route_rows:
                 pid = int(rr.get("panel_id") or 0)
-                if pid <= 0 or pid in seen_panels or rr.get("rtype") not in ("group", "inbound"):
+                rtype = str(rr.get("rtype") or "")
+                route_key = (pid, rtype)
+                if pid <= 0 or route_key in seen_routes or rtype not in ("group", "inbound"):
                     return f"مسیر پنل یا منبع دسته «{name}» نامعتبر یا تکراری است"
-                seen_panels.add(pid)
+                seen_routes.add(route_key)
             custom = row.get("custom") if isinstance(row.get("custom"), dict) else {}
             try:
                 minimum = self.num(custom.get("min_gb"), 0.1, 100000, 1)
@@ -959,8 +981,18 @@ class SaleBot(AdminBot):
             if cid not in category_ids:
                 return f"دسته‌بندی محصول «{name}» وجود ندارد"
             ids.add(pid)
+            product_routes = row.get("routing") if isinstance(row.get("routing"), list) else []
+            if self.panel_half(product_routes):
+                return f"برای محصول «{name}» حداقل یک اینباند/گروه انتخاب کنید"
+            normalized_product_routes = [r for r in self.panel_rows(self.panel_ok(product_routes)) if r.get("panel_id")]
+            seen_product_routes = set()
+            for rr in normalized_product_routes:
+                route_key = (int(rr.get("panel_id") or 0), str(rr.get("rtype") or ""))
+                if route_key[0] <= 0 or route_key[1] not in ("group", "inbound") or route_key in seen_product_routes:
+                    return f"مسیر پنل محصول «{name}» نامعتبر یا تکراری است"
+                seen_product_routes.add(route_key)
             clean.append(dict(id=pid, name=name, category_id=cid, type=cid, gb=gb, price=price, days=days,
-                              max_clients=max_clients, active=bool(row.get("active", True))))
+                              max_clients=max_clients, active=bool(row.get("active", True)), routing=normalized_product_routes))
         self.store("agency_categories", categories)
         self.store("agency_products", clean)
         # Read-only compatibility snapshots for older bot builds; category data is canonical.

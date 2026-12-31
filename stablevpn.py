@@ -283,7 +283,11 @@ def create_blueprint(xp):
         receipt_name = os.path.basename(str(o["receipt"] or ""))
         if not receipt_name or receipt_name != o["receipt"]:
             raise Fail("رسید پیدا نشد", 404)
-        return send_file(os.path.join(rdir, receipt_name), as_attachment=False, max_age=0)
+        receipt_path = os.path.realpath(os.path.join(rdir, receipt_name))
+        receipt_root = os.path.realpath(rdir)
+        if not receipt_path.startswith(receipt_root + os.sep) or not os.path.isfile(receipt_path):
+            raise Fail("فایل تصویر رسید روی سرور موجود نیست؛ مدیر باید نسخه پشتیبان را بررسی کند", 404)
+        return send_file(receipt_path, as_attachment=False, max_age=0)
 
     def remote_user(panel_id, email):
         result = xp.PM.call(panel_id, "get_user", email)
@@ -472,7 +476,11 @@ def create_blueprint(xp):
         receipt_name = os.path.basename(str(o["receipt"] or ""))
         if not receipt_name or receipt_name != o["receipt"]:
             raise Fail("رسید پیدا نشد", 404)
-        return send_file(os.path.join(rdir, receipt_name), as_attachment=False, max_age=0)
+        receipt_path = os.path.realpath(os.path.join(rdir, receipt_name))
+        receipt_root = os.path.realpath(rdir)
+        if not receipt_path.startswith(receipt_root + os.sep) or not os.path.isfile(receipt_path):
+            raise Fail("فایل تصویر رسید روی سرور موجود نیست؛ احتمالاً فایل از بکاپ قبلی بازیابی نشده است", 404)
+        return send_file(receipt_path, as_attachment=False, max_age=0)
 
     @bp.get(ADM + "/data")
     @auth(owner=True)

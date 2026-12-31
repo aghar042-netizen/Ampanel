@@ -59,6 +59,7 @@ fun StableVpnRoot(vm: StableVpnViewModel = viewModel(), servers: ServersViewMode
     var tab by remember { mutableStateOf(AppTab.HOME) }
     var showAuth by remember { mutableStateOf(false) }
     var checkoutPlan by remember { mutableStateOf<Plan?>(null) }
+    var pendingPingPermission by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
 
     LaunchedEffect(ui.notice) {
@@ -74,8 +75,10 @@ fun StableVpnRoot(vm: StableVpnViewModel = viewModel(), servers: ServersViewMode
 
     val context = LocalContext.current
     val vpnPermission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK) servers.toggleConnection()
-        else servers.postNotice("برای اتصال، اجازه VPN لازم است.")
+        if (result.resultCode == Activity.RESULT_OK) {
+            if (pendingPingPermission) servers.testPings() else servers.toggleConnection()
+        } else servers.postNotice("برای تست تأخیر واقعی، اجازه VPN لازم است.")
+        pendingPingPermission = false
     }
     val purchasedLink = (ui.service as? Load.Ready)?.value?.link
     LaunchedEffect(purchasedLink) {
@@ -168,7 +171,17 @@ fun StableVpnRoot(vm: StableVpnViewModel = viewModel(), servers: ServersViewMode
                         onSelect = { servers.selectServer(it) },
                         onAddText = { servers.addFromText(it) },
                         onRefresh = { servers.refreshSubscriptions() },
-                        onTestPings = { servers.testPings() },
+                        onTestPings = {
+                            if (serversUi.connection != ConnectionState.DISCONNECTED) {
+                                servers.postNotice("برای تست تأخیر واقعی، ابتدا اتصال VPN را قطع کنید.")
+                            } else {
+                                val consent = VpnService.prepare(context)
+                                if (consent != null) {
+                                    pendingPingPermission = true
+                                    vpnPermission.launch(consent)
+                                } else servers.testPings()
+                            }
+                        },
                         onToggleConnection = {
                             val consent = if (serversUi.connection == ConnectionState.DISCONNECTED) VpnService.prepare(context) else null
                             if (consent != null) vpnPermission.launch(consent) else servers.toggleConnection()
@@ -208,7 +221,6 @@ fun StableVpnRoot(vm: StableVpnViewModel = viewModel(), servers: ServersViewMode
 
                     AppTab.ACCOUNT -> AccountScreen(
                         loggedIn = ui.loggedIn,
-                        serverUrl = ui.serverUrl,
                         busy = ui.busy,
                         onSignIn = { showAuth = true },
                         onLogout = { vm.logout() }

@@ -7248,7 +7248,10 @@ def _tg_describe(status, j):
 
 
 BULK_RECEIPTS_DIR = os.path.join(HERE, "private_receipts")
+# StableVPN receipts live beside the configured SQLite database, matching stablevpn.py.
+STABLEVPN_RECEIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(DB)), "svpn_receipts")
 os.makedirs(BULK_RECEIPTS_DIR, mode=0o700, exist_ok=True)
+os.makedirs(STABLEVPN_RECEIPTS_DIR, mode=0o700, exist_ok=True)
 _BULK_MAX_RECEIPT = 8 * 1024 * 1024
 _BULK_ALLOWED_EXT = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
 _BULK_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".pdf": "application/pdf"}
@@ -11874,6 +11877,16 @@ def _build_backup(password=""):
         base = os.path.basename(path)
         with open(path, "rb") as fh:
             data["files"][base] = base64.b64encode(fh.read()).decode("ascii")
+    # StableVPN stores only the generated basename in svpn_orders.receipt.
+    # Prefix attachment names in the archive to avoid collisions with bulk receipts.
+    stable_root = os.path.realpath(STABLEVPN_RECEIPTS_DIR)
+    for row in data["tables"].get("svpn_orders", []):
+        base = os.path.basename(str(row.get("receipt") or ""))
+        path = os.path.realpath(os.path.join(STABLEVPN_RECEIPTS_DIR, base)) if base else ""
+        if not base or base != row.get("receipt") or not path.startswith(stable_root + os.sep) or not os.path.isfile(path):
+            raise XErr("بکاپ کامل نیست: فایل رسید StableVPN یکی از سفارش‌ها پیدا نشد")
+        with open(path, "rb") as fh:
+            data["files"]["svpn__" + base] = base64.b64encode(fh.read()).decode("ascii")
     # Panel credentials are stored encrypted at rest. Keep them encrypted in the
     # archive too; restore on a replacement host requires the same SECRET_KEY.
     name = "ampanel-backup-" + time.strftime("%Y%m%d-%H%M%S")
@@ -11907,6 +11920,15 @@ def _build_db_backup():
                     raise XErr("بکاپ کامل نیست: فایل رسید یکی از سفارش‌ها پیدا نشد")
                 with open(real, "rb") as fh:
                     dst.execute("INSERT OR REPLACE INTO _backup_files VALUES(?,?)", (os.path.basename(real), fh.read()))
+            if dst.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='svpn_orders'").fetchone():
+                stable_root = os.path.realpath(STABLEVPN_RECEIPTS_DIR)
+                for (receipt,) in dst.execute("SELECT receipt FROM svpn_orders").fetchall():
+                    base = os.path.basename(str(receipt or ""))
+                    real = os.path.realpath(os.path.join(STABLEVPN_RECEIPTS_DIR, base)) if base else ""
+                    if not base or base != receipt or not real.startswith(stable_root + os.sep) or not os.path.isfile(real):
+                        raise XErr("بکاپ کامل نیست: فایل رسید StableVPN یکی از سفارش‌ها پیدا نشد")
+                    with open(real, "rb") as fh:
+                        dst.execute("INSERT OR REPLACE INTO _backup_files VALUES(?,?)", ("svpn__" + base, fh.read()))
             dst.commit()
             dst.execute("PRAGMA journal_mode=DELETE")
             dst.execute("VACUUM")
@@ -12028,9 +12050,16 @@ def _xp_apply(tabs, skip_unknown=False, report=None):
             raise ValueError("فایل رسید در بکاپ نامعتبر است") from exc
         if len(raw) > 20 * 1024 * 1024 or os.path.basename(filename) != filename:
             raise ValueError("فایل رسید در بکاپ نامعتبر است")
-        target = os.path.realpath(os.path.join(receipt_root, filename))
-        if not target.startswith(receipt_root + os.sep):
-            raise ValueError("مسیر فایل رسید نامعتبر است")
+        if filename.startswith("svpn__"):
+            stable_name = filename[len("svpn__"):]
+            stable_root = os.path.realpath(STABLEVPN_RECEIPTS_DIR)
+            target = os.path.realpath(os.path.join(STABLEVPN_RECEIPTS_DIR, stable_name))
+            if not stable_name or os.path.basename(stable_name) != stable_name or not target.startswith(stable_root + os.sep):
+                raise ValueError("مسیر فایل رسید StableVPN نامعتبر است")
+        else:
+            target = os.path.realpath(os.path.join(receipt_root, filename))
+            if not target.startswith(receipt_root + os.sep):
+                raise ValueError("مسیر فایل رسید نامعتبر است")
         decoded_files[filename] = raw
     safe = _safety_copy()
     c = db()
@@ -12089,8 +12118,15 @@ def _xp_apply(tabs, skip_unknown=False, report=None):
     try:
         os.makedirs(BULK_RECEIPTS_DIR, mode=0o700, exist_ok=True)
         for filename, raw in decoded_files.items():
-            target = os.path.realpath(os.path.join(BULK_RECEIPTS_DIR, filename))
-            if not target.startswith(os.path.realpath(BULK_RECEIPTS_DIR) + os.sep):
+            if filename.startswith("svpn__"):
+                stable_name = filename[len("svpn__"):]
+                os.makedirs(STABLEVPN_RECEIPTS_DIR, mode=0o700, exist_ok=True)
+                target = os.path.realpath(os.path.join(STABLEVPN_RECEIPTS_DIR, stable_name))
+                root = os.path.realpath(STABLEVPN_RECEIPTS_DIR)
+            else:
+                target = os.path.realpath(os.path.join(BULK_RECEIPTS_DIR, filename))
+                root = os.path.realpath(BULK_RECEIPTS_DIR)
+            if not target.startswith(root + os.sep):
                 raise ValueError("مسیر فایل رسید نامعتبر است")
             with open(target, "wb") as fh:
                 fh.write(raw)

@@ -39,13 +39,14 @@ class XrayVpnService : VpnService() {
             return START_NOT_STICKY
         }
         val serverId = intent.getStringExtra(EXTRA_ID)
-        showNotification(intent.getStringExtra(EXTRA_NAME).orEmpty())
-        TunnelState.flow.value = Tunnel(ConnectionState.CONNECTING, serverId)
-        worker.execute { connect(link, serverId) }
+        val testOnly = intent.getBooleanExtra(EXTRA_TEST_ONLY, false)
+        showNotification(if (testOnly) "تست تأخیر سرور" else intent.getStringExtra(EXTRA_NAME).orEmpty())
+        if (!testOnly) TunnelState.flow.value = Tunnel(ConnectionState.CONNECTING, serverId)
+        worker.execute { connect(link, serverId, testOnly) }
         return START_NOT_STICKY
     }
 
-    private fun connect(link: String, serverId: String?) {
+    private fun connect(link: String, serverId: String?, testOnly: Boolean = false) {
         try {
             release()
             val config = XrayConfig.build(link)
@@ -71,15 +72,22 @@ class XrayVpnService : VpnService() {
             controller.startLoop(config, descriptor.fd)
             check(controller.isRunning) { "هسته اجرا نشد." }
             // "Connected" only after a real request went through the server.
-            try {
-                controller.measureDelay("https://www.gstatic.com/generate_204")
+            val delayMs = try {
+                controller.measureDelay("https://www.gstatic.com/generate_204").toInt()
             } catch (e: Exception) {
+                if (testOnly && serverId != null) TunnelState.pingResults.tryEmit(serverId to null)
                 throw IllegalStateException("سرور پاسخ نداد؛ سرور دیگری را امتحان کنید.", e)
+            }
+            if (testOnly) {
+                if (serverId != null) TunnelState.pingResults.tryEmit(serverId to delayMs.coerceAtLeast(0))
+                finish(null)
+                return
             }
             TunnelState.flow.value = Tunnel(ConnectionState.CONNECTED, serverId, "اتصال برقرار شد.")
         } catch (e: Throwable) {
             Log.w("XrayVpnService", "connect failed", e)
-            finish(e.message ?: "اتصال ناموفق بود.")
+            if (testOnly && serverId != null) TunnelState.pingResults.tryEmit(serverId to null)
+            finish(if (testOnly) null else (e.message ?: "اتصال ناموفق بود."))
         }
     }
 
@@ -140,6 +148,15 @@ class XrayVpnService : VpnService() {
         private const val EXTRA_LINK = "link"
         private const val EXTRA_ID = "id"
         private const val EXTRA_NAME = "name"
+        private const val EXTRA_TEST_ONLY = "test_only"
+
+        fun startTest(context: Context, link: String, id: String, name: String) {
+            context.startForegroundService(
+                Intent(context, XrayVpnService::class.java)
+                    .putExtra(EXTRA_LINK, link).putExtra(EXTRA_ID, id)
+                    .putExtra(EXTRA_NAME, name).putExtra(EXTRA_TEST_ONLY, true)
+            )
+        }
 
         fun start(context: Context, link: String, id: String, name: String) {
             context.startForegroundService(
