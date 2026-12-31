@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.IOException
+import com.stablevpn.app.vpn.TunnelState
+import com.stablevpn.app.vpn.XrayVpnService
 
 data class ServersUi(
     val sources: List<SubscriptionSource> = emptyList(),
@@ -37,9 +39,29 @@ data class ServersUi(
 
 class ServersViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = SubscriptionRepository(application)
-    private val engine: TunnelEngine = NoTunnelEngine()
     private val state = MutableStateFlow(ServersUi(sources = repository.load()))
     val ui: StateFlow<ServersUi> = state.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            TunnelState.flow.collect { tunnel ->
+                state.update {
+                    it.copy(
+                        connection = tunnel.state,
+                        selectedServerId = tunnel.serverId ?: it.selectedServerId,
+                        notice = tunnel.message ?: it.notice
+                    )
+                }
+                // Show each message once, not again when the screen is recreated.
+                if (tunnel.message != null) TunnelState.flow.compareAndSet(tunnel, tunnel.copy(message = null))
+            }
+        }
+    }
+
+    /** Adds the purchased subscription to the home list once. */
+    fun addPurchased(link: String) {
+        if (state.value.sources.none { it.url == link }) addFromText(link)
+    }
 
     fun clearNotice() = state.update { it.copy(notice = null) }
     fun postNotice(message: String) = state.update { it.copy(notice = message) }
@@ -113,7 +135,10 @@ class ServersViewModel(application: Application) : AndroidViewModel(application)
 
     fun setFilter(sourceId: String?) = state.update { it.copy(filterSourceId = sourceId) }
 
-    fun selectServer(serverId: String) = state.update { it.copy(selectedServerId = serverId) }
+    fun selectServer(serverId: String) {
+        if (state.value.connection != ConnectionState.DISCONNECTED) postNotice("برای تغییر سرور، اول اتصال را قطع کنید.")
+        else state.update { it.copy(selectedServerId = serverId) }
+    }
 
     /** Measures every server in the current filter in parallel and updates each result as it arrives. */
     fun testPings() {
@@ -136,33 +161,19 @@ class ServersViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /** Call only after Android's VPN permission has been granted. */
     fun toggleConnection() {
-        when (state.value.connection) {
-            ConnectionState.CONNECTING -> return
-            ConnectionState.CONNECTED -> viewModelScope.launch {
-                engine.stop()
-                state.update { it.copy(connection = ConnectionState.DISCONNECTED, notice = "اتصال قطع شد.") }
-            }
-            ConnectionState.DISCONNECTED -> {
-                val server = state.value.selectedServer
-                if (server == null) {
-                    postNotice("ابتدا یک سرور را انتخاب کنید.")
-                    return
-                }
-                viewModelScope.launch {
-                    state.update { it.copy(connection = ConnectionState.CONNECTING) }
-                    engine.start(server)
-                        .onSuccess {
-                            state.update { it.copy(connection = ConnectionState.CONNECTED, notice = "به ${server.name} متصل شدید.") }
-                        }
-                        .onFailure { error ->
-                            state.update {
-                                it.copy(connection = ConnectionState.DISCONNECTED, notice = error.message ?: "اتصال ناموفق بود.")
-                            }
-                        }
-                }
-            }
+        val app = getApplication<Application>()
+        if (state.value.connection != ConnectionState.DISCONNECTED) {
+            XrayVpnService.stop(app)
+            return
         }
+        val server = state.value.selectedServer
+        if (server == null) {
+            postNotice("ابتدا یک سرور را انتخاب کنید.")
+            return
+        }
+        XrayVpnService.start(app, server.raw, server.id, server.name)
     }
 
     private fun upsert(source: SubscriptionSource) {

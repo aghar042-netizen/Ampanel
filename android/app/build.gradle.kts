@@ -1,3 +1,6 @@
+import java.net.URI
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -12,11 +15,13 @@ android {
         applicationId = "com.stablevpn.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.0.5"
+        versionCode = 7
+        versionName = "1.0.7"
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
 
     buildFeatures { compose = true }
+    packaging { jniLibs { useLegacyPackaging = true } }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -24,7 +29,24 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 
+// The Xray core (about 60 MB) is downloaded once and checked against a fixed hash.
+val downloadCore by tasks.registering {
+    val target = file("libs/libv2ray.aar")
+    val url = "https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.12.22/libv2ray.aar"
+    val sha256 = "6dd2e2a0d7a07713790b96109020667594db920153c5a0e924a7dbfa166330e0"
+    doLast {
+        fun hash() = MessageDigest.getInstance("SHA-256").digest(target.readBytes()).joinToString("") { "%02x".format(it) }
+        if (!target.exists() || hash() != sha256) {
+            target.parentFile.mkdirs()
+            URI(url).toURL().openStream().use { input -> target.outputStream().use { input.copyTo(it) } }
+            check(hash() == sha256) { "libv2ray.aar: SHA-256 mismatch" }
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(downloadCore) }
+
 dependencies {
+    implementation(files("libs/libv2ray.aar"))
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.compose.ui:ui")

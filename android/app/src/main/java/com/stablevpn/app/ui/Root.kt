@@ -1,6 +1,13 @@
 package com.stablevpn.app.ui
 
+import android.app.Activity
+import android.net.VpnService
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import com.stablevpn.app.Load
+import com.stablevpn.app.servers.ConnectionState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -65,7 +72,21 @@ fun StableVpnRoot(vm: StableVpnViewModel = viewModel(), servers: ServersViewMode
         servers.clearNotice()
     }
 
+    val context = LocalContext.current
+    val vpnPermission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) servers.toggleConnection()
+        else servers.postNotice("برای اتصال، اجازه VPN لازم است.")
+    }
+    val purchasedLink = (ui.service as? Load.Ready)?.value?.link
+    LaunchedEffect(purchasedLink) {
+        if (!purchasedLink.isNullOrBlank()) servers.addPurchased(purchasedLink)
+    }
+
     val overlayOpen = showAuth || checkoutPlan != null
+
+    LaunchedEffect(tab, checkoutPlan) {
+        if (ui.loggedIn) vm.refreshPrivate() else if (tab == AppTab.PLANS) vm.refreshPlans()
+    }
 
     BackHandler(enabled = overlayOpen) {
         if (checkoutPlan != null) {
@@ -130,12 +151,8 @@ fun StableVpnRoot(vm: StableVpnViewModel = viewModel(), servers: ServersViewMode
                     onSubmit = { username, password, register ->
                         vm.authenticate(username, password, register) {
                             showAuth = false
-                            val pending = vm.takePendingPlan()
-                            if (pending != null) {
-                                vm.beginCheckout(pending)
-                                checkoutPlan = pending
-                                tab = AppTab.PLANS
-                            }
+                            // Plans differ per account, so let the user pick from the reloaded list.
+                            if (vm.takePendingPlan() != null) tab = AppTab.PLANS
                         }
                     },
                     onBack = {
@@ -152,7 +169,10 @@ fun StableVpnRoot(vm: StableVpnViewModel = viewModel(), servers: ServersViewMode
                         onAddText = { servers.addFromText(it) },
                         onRefresh = { servers.refreshSubscriptions() },
                         onTestPings = { servers.testPings() },
-                        onToggleConnection = { servers.toggleConnection() },
+                        onToggleConnection = {
+                            val consent = if (serversUi.connection == ConnectionState.DISCONNECTED) VpnService.prepare(context) else null
+                            if (consent != null) vpnPermission.launch(consent) else servers.toggleConnection()
+                        },
                         onNotice = { servers.postNotice(it) }
                     )
 

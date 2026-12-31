@@ -85,24 +85,31 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
     fun refreshPrivate() {
         val url = state.value.serverUrl.trim()
         if (!repository.hasSession() || !url.startsWith("https://")) return
+        // Buy and renewal plans differ, and an approved order switches the account to renewal.
+        refreshPlans()
         viewModelScope.launch {
             state.update { it.copy(busy = true, service = Load.Loading, orders = Load.Loading) }
             try {
-                val subscription = repository.loadSubscription(url)
-                val orders = repository.loadOrders(url)
-                val cards = repository.loadCards(url)
+                val service = loadPart { repository.loadSubscription(url) }
+                val orders = loadPart { repository.loadOrders(url) }
+                val cards = loadPart { repository.loadCards(url) }
                 state.update {
-                    it.copy(service = Load.Ready(subscription), orders = Load.Ready(orders), cards = cards)
+                    it.copy(service = service, orders = orders, cards = (cards as? Load.Ready)?.value ?: it.cards)
                 }
             } catch (e: SessionExpiredException) {
                 expireSession()
-            } catch (e: Exception) {
-                val message = messageOf(e)
-                state.update { it.copy(service = Load.Failed(message), orders = Load.Failed(message)) }
             } finally {
                 state.update { it.copy(busy = false) }
             }
         }
+    }
+
+    private suspend fun <T> loadPart(block: suspend () -> T): Load<T> = try {
+        Load.Ready(block())
+    } catch (e: SessionExpiredException) {
+        throw e
+    } catch (e: Exception) {
+        Load.Failed(messageOf(e))
     }
 
     fun authenticate(username: String, password: String, register: Boolean, onDone: () -> Unit) {
@@ -119,7 +126,6 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
                         notice = if (register) "حساب ساخته شد." else "با موفقیت وارد شدید."
                     )
                 }
-                refreshPlans()
                 refreshPrivate()
                 onDone()
             } catch (e: Exception) {
@@ -144,6 +150,7 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
                     busy = false, notice = "از حساب خارج شدید."
                 )
             }
+            refreshPlans()
         }
     }
 
@@ -188,6 +195,7 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
                 // A 4xx is a definitive answer. Retrying with the same key cannot succeed, so start over next time.
                 if (e.httpCode in 400..499) attempt = null
                 state.update { it.copy(notice = e.message) }
+                refreshPrivate()
             } catch (e: IOException) {
                 state.update {
                     it.copy(notice = "اتصال به سرور برقرار نشد. دوباره تلاش کنید؛ درخواست با همان کلید ارسال می‌شود.")
@@ -209,6 +217,7 @@ class StableVpnViewModel(application: Application) : AndroidViewModel(applicatio
                 notice = "نشست شما منقضی شده است؛ دوباره وارد شوید."
             )
         }
+        refreshPlans()
     }
 
     private fun readReceipt(uri: Uri): ReceiptFile {

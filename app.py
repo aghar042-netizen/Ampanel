@@ -4030,6 +4030,8 @@ def _xui_prov_create(p, *, username, quota_bytes=0, expire_ms=0, inbound_ids=(),
         _add_client_modern(p, cl, ibs)
     else:
         _add_client_legacy(p, cl, ibs[0])
+    # The 15s list caches predate this user; a read-back right after create must not miss it.
+    IBC.pop(p["id"], None); CLC.pop(p["id"], None); _snap_dirty(p["id"])
     return dict(remote_id=str(username), username=str(username), uid=uid, sub_token=subid,
                 enabled=str(status) != "disabled", total=int(quota_bytes or 0),
                 expire_ms=int(expire_ms or 0), mode="modern" if mod else "legacy")

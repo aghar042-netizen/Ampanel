@@ -36,7 +36,7 @@ fun AuthScreen(
     ) {
         ScreenTitle(
             if (register) "ساخت حساب کاربری" else "ورود به حساب",
-            if (pendingPlanTitle != null) "پس از ورود، خرید پلن «$pendingPlanTitle» ادامه می‌یابد."
+            if (pendingPlanTitle != null) "پس از ورود، پلن «$pendingPlanTitle» یا پلن تمدید حساب خود را انتخاب کنید."
             else "برای خرید، تمدید و مشاهده سرویس، وارد حساب شوید."
         )
 

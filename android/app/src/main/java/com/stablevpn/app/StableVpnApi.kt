@@ -157,9 +157,12 @@ class StableVpnRepository(context: Context) {
             val tokens = renewed.body()
             if (renewed.isSuccessful && tokens != null) {
                 store.save(tokens)
-            } else {
+            } else if (renewed.code() == 401) {
                 store.clearSession()
                 throw SessionExpiredException()
+            } else {
+                // 429, 5xx, proxy errors: keep the session so the user can simply retry.
+                throw failure(renewed)
             }
         }
     }

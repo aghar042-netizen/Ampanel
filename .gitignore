@@ -35,3 +35,5 @@ dist/
 *.swp
 .DS_Store
 Thumbs.db
+
+android/app/libs/
