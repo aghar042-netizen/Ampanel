@@ -11125,6 +11125,38 @@ def _fetch_sub_content(p, sid):
 
 UPC = {}
 
+# Last known-good generated links for each 3x-ui client.  Unlike the short
+# upstream-subscription cache above, this also covers panels whose configs are
+# generated locally from inbound settings.  It is consulted ONLY after a live
+# panel read fails; a successful live read (including an empty result) always
+# wins so deleted/disabled configs are not kept serving.
+_SUB_LINK_CACHE = {}
+_SUB_LINK_CACHE_TTL = 300
+
+
+def _sub_link_cache_key(panel, email):
+    return (int(panel["id"]), str(email or "").casefold())
+
+
+def _sub_link_cache_get(panel, email):
+    key = _sub_link_cache_key(panel, email)
+    item = _SUB_LINK_CACHE.get(key)
+    if not item:
+        return []
+    saved_at, links = item
+    if time.time() - saved_at > _SUB_LINK_CACHE_TTL:
+        _SUB_LINK_CACHE.pop(key, None)
+        return []
+    return list(links)
+
+
+def _sub_link_cache_put(panel, email, links):
+    key = _sub_link_cache_key(panel, email)
+    if links:
+        _SUB_LINK_CACHE[key] = (time.time(), list(links))
+    else:
+        _SUB_LINK_CACHE.pop(key, None)
+
 
 def _upstream_links(p, sid):
     """لینک‌های خود ساب 3x-ui (۲۰ ثانیه کش) — دقیقاً همان چیزی که پنل اصلی می‌دهد."""
@@ -11199,21 +11231,37 @@ def _sub_links(p, rows, info):
                     add(up)
                     continue
             got = []
+            live_failed = False
             for attempt in (0, 1):
                 try:
                     got = build_links(bp, rows)
+                    live_failed = False
                     break
                 except XErr as e:
+                    live_failed = True
                     log.warning("build_links failed panel=%s (attempt %s): %s", bp["id"], attempt + 1, e)
                     if attempt == 0:
                         _clear(bp)
                 except Exception:
+                    live_failed = True
                     log.exception("build_links crashed panel=%s", bp["id"])
                     break
-            if not got and bp.get("sub_url") and info.get("sub_id"):
+            if not live_failed:
+                # A successful live response is authoritative, even when it
+                # contains no configs; never resurrect a removed remote client.
+                _sub_link_cache_put(bp, email, got)
+            elif not got:
+                # Preserve the last working 3x-ui config during a temporary
+                # outage so another healthy provider can still serve the user.
+                got = _sub_link_cache_get(bp, email)
+                if got:
+                    log.warning("serving cached subscription links for unavailable panel=%s email=%s",
+                                bp["id"], email)
+            if not got and not live_failed and bp.get("sub_url") and info.get("sub_id"):
                 content, _, err = _fetch_sub_content(bp, info["sub_id"])
                 if not err:
                     got = _parse_upstream(content)
+                    _sub_link_cache_put(bp, email, got)
             add(got)
         except Exception as e:
             log.warning("panel %s links unavailable: %s", bp["id"], str(e)[:160])
