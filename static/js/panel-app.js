@@ -303,7 +303,7 @@ function StableVpnPage({ rtl, api, notify }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [plan, setPlan] = useState(null);
-    const [inbounds, setInbounds] = useState([]);
+    const [resourcesByPanel, setResourcesByPanel] = useState({});
     const [loadingInbounds, setLoadingInbounds] = useState(false);
     const [searchText, setSearchText] = useState('');
     const [orderStatus, setOrderStatus] = useState('all');
@@ -325,14 +325,15 @@ function StableVpnPage({ rtl, api, notify }) {
     useEffect(() => { load(); }, []);
     useEffect(() => {
         let active = true;
-        if (!plan || !plan.panel_id) { setInbounds([]); return () => { active = false; }; }
+        const ids = [...new Set((plan?.routing || []).map(x => Number(x.panel_id)).filter(Boolean))];
+        if (!ids.length) { setResourcesByPanel({}); setLoadingInbounds(false); return () => { active = false; }; }
         setLoadingInbounds(true);
-        api('/api/stablevpn/admin/inbounds?panel_id=' + encodeURIComponent(plan.panel_id))
-            .then(rows => { if (active) setInbounds(Array.isArray(rows) ? rows : []); })
-            .catch(e => { if (active) notify(e.message || 'Inbound load failed', 'error'); })
+        Promise.all(ids.map(async pid => [pid, await api('/api/stablevpn/admin/inbounds?panel_id=' + encodeURIComponent(pid))]))
+            .then(rows => { if (active) setResourcesByPanel(Object.fromEntries(rows.map(([pid, items]) => [pid, Array.isArray(items) ? items : []]))); })
+            .catch(e => { if (active) notify(e.message || 'Resource load failed', 'error'); })
             .finally(() => { if (active) setLoadingInbounds(false); });
         return () => { active = false; };
-    }, [plan && plan.panel_id]);
+    }, [plan && (plan.routing || []).map(x => Number(x.panel_id)).join(',')]);
     const action = async (url, body, success) => {
         setBusy(true);
         try {
@@ -372,22 +373,23 @@ function StableVpnPage({ rtl, api, notify }) {
             el('td',null,money(o.amount)),
             el('td',null,date(o.created)),
             el('td',null,el('span',{className:'svpn-status '+(o.status || '')},o.status || '—')),
-            el('td',null,o.receipt ? el('a',{href:'/api/stablevpn/admin/orders/'+o.id+'/receipt',target:'_blank',rel:'noopener',className:'svpn-link'},T('مشاهده رسید','View receipt')) : '—'),
+            el('td',null,o.receipt ? el('a',{href:(location.pathname.replace(/\/stablevpn\/?$/,'').replace(/\/$/,'') || '')+'/api/stablevpn/admin/orders/'+o.id+'/receipt',target:'_blank',rel:'noopener',className:'svpn-link'},T('مشاهده رسید','View receipt')) : '—'),
             el('td',null,...ops)
         );
     });
     const visibleOrders = orderRows.filter(row => true); // table rows are rendered from the current API result
-    const planRows = (data?.plans || []).map(p => el('tr',{key:p.id},
-        el('td',null,p.title),
-        el('td',null,money(p.price)),
-        el('td',null,Number(p.gb)+' GB'),
-        el('td',null,Number(p.days)+' '+T('روز','days')),
-        el('td',null,data.panels?.find(x => Number(x.id) === Number(p.panel_id))?.name || '#'+p.panel_id),
-        el('td',null,'#'+p.inbound),
-        el('td',null,p.kind),
-        el('td',null,p.active ? T('فعال','Active') : T('غیرفعال','Inactive')),
-        el('td',null,btn(T('ویرایش','Edit'),() => setPlan({...p})))
-    ));
+    const planRows = (data?.plans || []).map(p => {
+        const routes=p.routing||[];
+        const panelNames=routes.map(r=>data.panels?.find(x=>Number(x.id)===Number(r.panel_id))?.name||'#'+r.panel_id).join('، ');
+        const resourceNames=routes.map(r=>'#'+r.panel_id+': '+(r.ids||[]).map(id=>'#'+id).join(', ')).join(' | ');
+        return el('tr',{key:p.id},el('td',null,p.title),el('td',null,money(p.price)),
+            el('td',null,Number(p.gb)+' GB'),el('td',null,Number(p.days)+' '+T('روز','days')),
+            el('td',null,panelNames),el('td',null,resourceNames),el('td',null,p.kind),
+            el('td',null,p.active?T('فعال','Active'):T('غیرفعال','Inactive')),
+            el('td',null,btn(T('ویرایش','Edit'),()=>setPlan({...p,routing:routes.map(r=>({...r,ids:(r.ids||[]).map(String)}))})),
+                btn(T('حذف','Delete'),async()=>{if(!window.confirm(T('این پلن حذف شود؟','Delete this plan?')))return;await action('/api/stablevpn/admin/plans/'+p.id+'/delete',{},T('پلن حذف شد','Plan deleted'));},'danger'))
+        );
+    });
     const userRows = (data?.users || []).map(u => el('tr',{key:u.id},
         el('td',null,'#'+u.id),el('td',null,u.username || '—'),
         el('td',null,u.active ? T('فعال','Active') : T('مسدود','Blocked')),
@@ -440,16 +442,16 @@ function StableVpnPage({ rtl, api, notify }) {
     } else if (tab === 'plans') {
         content = el('section',{className:'card svpn-panel-card'},
             el('div',{className:'card-head'},el('h3',null,T('پلن‌های فروش','Sales plans')),
-                btn(T('افزودن پلن','Add plan'),() => setPlan({title:'',description:'',price:'',gb:'',days:30,kind:'both',panel_id:data.panels?.[0]?.id || '',inbound:'',active:1,sort:0}),'primary')),
+                btn(T('افزودن پلن','Add plan'),() => setPlan({title:'',description:'',price:'',gb:'',days:30,kind:'both',routing:[],active:1,sort:0}),'primary')),
             el('div',{className:'svpn-toolbar'},el('label',{className:'svpn-search'},el(Ico,{n:'search',size:17}),el('input',{type:'search',value:searchText,onChange:e=>setSearchText(e.target.value),placeholder:T('جست‌وجوی نام پلن یا پنل…','Search plan or panel…')}))),
-            table([T('نام پلن','Plan'),T('قیمت','Price'),T('حجم','Volume'),T('مدت','Duration'),T('پنل','Panel'),T('Inbound','Inbound'),T('نوع','Type'),T('وضعیت','Status'),T('عملیات','Actions')],planRows.filter((row,i)=>{const p=(data?.plans||[])[i]||{};const q=searchText.trim().toLocaleLowerCase();return !q||[p.title,p.kind,p.panel_id,p.inbound].some(v=>String(v??'').toLocaleLowerCase().includes(q));})),
+            table([T('نام پلن','Plan'),T('قیمت','Price'),T('حجم','Volume'),T('مدت','Duration'),T('پنل','Panel'),T('Inbound','Inbound'),T('نوع','Type'),T('وضعیت','Status'),T('عملیات','Actions')],planRows.filter((row,i)=>{const p=(data?.plans||[])[i]||{};const q=searchText.trim().toLocaleLowerCase();return !q||[p.title,p.kind,(p.routing||[]).map(r=>r.panel_id+':'+(r.ids||[]).join(',')).join(' '),p.panel_id,p.inbound].some(v=>String(v??'').toLocaleLowerCase().includes(q));})),
             plan ? el('form',{className:'svpn-form svpn-plan-form card',onSubmit:e => {
                 e.preventDefault();
                 const d = new FormData(e.currentTarget);
                 action('/api/stablevpn/admin/plans',{
                     id:plan.id || null,title:d.get('title'),description:d.get('description'),
                     price:Number(d.get('price')),gb:Number(d.get('gb')),days:Number(d.get('days')),
-                    kind:d.get('kind'),panel_id:Number(d.get('panel_id')),inbound:Number(d.get('inbound')),
+                    kind:d.get('kind'),routing:(plan.routing||[]).map(r=>({panel_id:Number(r.panel_id),ids:(r.ids||[]).map(String)})),
                     active:Number(d.get('active')),sort:Number(d.get('sort') || 0)
                 },T('پلن ذخیره شد','Plan saved'));
             }},
@@ -457,8 +459,19 @@ function StableVpnPage({ rtl, api, notify }) {
                 el('div',{className:'svpn-plan-grid'},
                     ...[['title',T('نام پلن','Plan name'),plan.title,'text','مثلاً ۳۰ گیگ ویژه'],['description',T('توضیحات','Description'),plan.description || '','text','توضیح کوتاه برای کاربر'],['price',T('قیمت (تومان)','Price'),plan.price,'number','مثلاً ۱۵۰۰۰۰'],['gb',T('حجم (GB)','Volume'),plan.gb,'number','مثلاً ۳۰'],['days',T('مدت (روز)','Duration'),plan.days,'number','مثلاً ۳۰'],['sort',T('ترتیب نمایش','Display order'),plan.sort || 0,'number','0']].map(x => el('label',{key:x[0],className:'svpn-field'},el('span',null,x[1]),el('span',{className:'svpn-input-wrap'},el(Ico,{n:x[0]==='price'?'wallet':x[0]==='gb'?'database':x[0]==='days'?'calendar-days':x[0]==='title'?'tag':x[0]==='description'?'align-left':'list-ordered',size:17}),el('input',{name:x[0],type:x[3],inputMode:x[3]==='number'?'numeric':undefined,placeholder:x[4],defaultValue:x[2],required:['title','price','gb','days'].includes(x[0]),min:x[3]==='number'?0:undefined})))) ,
                     el('label',{className:'svpn-field'},el('span',null,T('نوع پلن','Plan type')),el('span',{className:'svpn-input-wrap'},el(Ico,{n:'repeat',size:17}),el('select',{name:'kind',defaultValue:plan.kind},el('option',{value:'new'},T('خرید جدید','New')),el('option',{value:'renew'},T('تمدید','Renewal')),el('option',{value:'both'},T('خرید و تمدید','Both'))))),
-                    el('label',{className:'svpn-field'},el('span',null,T('پنل مقصد','Target panel')),el('span',{className:'svpn-input-wrap'},el(Ico,{n:'server',size:17}),el('select',{name:'panel_id',value:plan.panel_id,onChange:e => setPlan(p => ({...p,panel_id:e.target.value,inbound:''}))},...(data.panels || []).map(p => el('option',{key:p.id,value:p.id},p.name))))),
-                    el('label',{className:'svpn-field'},el('span',null,'Inbound'),el('span',{className:'svpn-input-wrap'},el(Ico,{n:'network',size:17}),el('select',{name:'inbound',value:plan.inbound ?? '',onChange:e => setPlan(p => ({...p,inbound:e.target.value})),required:true,disabled:loadingInbounds},el('option',{value:''},loadingInbounds ? T('در حال دریافت','Loading') : T('انتخاب کنید','Select')), ...inbounds.map(i => el('option',{key:i.id,value:i.id},i.name+' · '+i.protocol+' · '+i.port))))),
+                    el('div',{className:'svpn-field svpn-route-picker'},el('span',null,T('پنل‌های مقصد (امکان انتخاب چند پنل)','Target panels (select multiple)')),
+                        ...(data.panels||[]).map(p=>{
+                            const route=(plan.routing||[]).find(x=>Number(x.panel_id)===Number(p.id));
+                            const resources=resourcesByPanel[p.id]||[];
+                            return el('div',{key:p.id,className:'svpn-route-panel'},
+                                el('label',{className:'svpn-route-check'},el('input',{type:'checkbox',checked:!!route,onChange:e=>setPlan(old=>({...old,routing:e.target.checked?[...(old.routing||[]),{panel_id:Number(p.id),rtype:String(p.ptype||'').toLowerCase()==='pasarguard'?'group':'inbound',ids:[]} ]:(old.routing||[]).filter(x=>Number(x.panel_id)!==Number(p.id))}))}),el('strong',null,p.name)),
+                                route?el('label',{className:'svpn-field'},el('span',null,T('اینباندها / گروه‌های این پنل','Inbounds / groups for this panel')),
+                                    el('select',{multiple:true,size:Math.min(5,Math.max(3,resources.length)),value:(route.ids||[]).map(String),disabled:loadingInbounds||!resources.length,
+                                        onChange:e=>{const ids=Array.from(e.target.selectedOptions).map(o=>String(o.value));setPlan(old=>({...old,routing:(old.routing||[]).map(x=>Number(x.panel_id)===Number(p.id)?{...x,ids}:x)}));}},
+                                        ...resources.map(x=>el('option',{key:x.id,value:String(x.id)},x.name+' · '+(x.type||x.protocol||'resource')+' · '+(x.port||''))))) : null
+                            );
+                        })
+                    ),
                     el('label',{className:'svpn-field'},el('span',null,T('وضعیت پلن','Plan status')),el('span',{className:'svpn-input-wrap'},el(Ico,{n:'toggle-right',size:17}),el('select',{name:'active',defaultValue:String(plan.active)},el('option',{value:'1'},T('فعال','Active')),el('option',{value:'0'},T('غیرفعال','Inactive')))))
                 ),
                 el('div',{className:'svpn-form-actions'},el('button',{type:'submit',className:'btn primary svpn-save-btn',disabled:busy || loadingInbounds},el(Ico,{n:'save',size:16}),T('ذخیره پلن','Save plan')),btn(T('انصراف','Cancel'),() => setPlan(null)))

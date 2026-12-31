@@ -130,6 +130,10 @@ class AggregatedSubscriptionTests(SubBase):
     def test_03_xui_down_pg_still_serves(self):
         j = self.mk_multi("sub3")
         token = j["link"].rsplit("/", 1)[1]
+        # Prime the last-known-good cache with one successful subscription fetch
+        # before simulating an outage; a cold cache cannot serve unknown configs.
+        initial_links = self.fetch_sub(token)
+        self.assertEqual(len(initial_links), 2, initial_links)
         self.xui.down = True
         links = self.fetch_sub(token)
         self.xui.down = False

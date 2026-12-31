@@ -30,7 +30,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_upgrade_preserves_data_and_adds_columns(self):
         self.legacy_db()
-        self.assertEqual(migrations.run(self.path), list(range(1, 22)))
+        self.assertEqual(migrations.run(self.path), list(range(1, 23)))
         c = sqlite3.connect(self.path)
         self.assertEqual(c.execute("SELECT email,volume,sub_id FROM clients").fetchall(), [("a@x", 10.0, "sid1")])
         self.assertEqual(c.execute("SELECT group_name FROM clients WHERE email='a@x'").fetchone(), ("reseller",))
@@ -39,7 +39,6 @@ class MigrationTests(unittest.TestCase):
         cols = [r[1] for r in c.execute("PRAGMA table_info(audit)")]
         for needed in ("outcome", "request_id", "detail"):
             self.assertIn(needed, cols)
-        # existing audit row keeps its data and gets the default outcome
         self.assertEqual(c.execute("SELECT actor,outcome FROM audit").fetchall(), [("owner", 1)])
         self.assertEqual(c.execute("SELECT username,session_epoch FROM admins").fetchone(), ("reseller",1))
         self.assertEqual(c.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0], migrations.MIGRATIONS[-1][0])
@@ -52,7 +51,6 @@ class MigrationTests(unittest.TestCase):
         ledger_cols = [r[1] for r in c.execute("PRAGMA table_info(admin_usage_ledger)")]
         self.assertIn("up_bytes", ledger_cols)
         self.assertIn("down_bytes", ledger_cols)
-        # migration 17: multi-provider panels
         panel_cols = [r[1] for r in c.execute("PRAGMA table_info(panels)")]
         for needed in ("ptype", "enabled", "extra", "last_ok_at", "last_error"):
             self.assertIn(needed, panel_cols)
@@ -60,10 +58,14 @@ class MigrationTests(unittest.TestCase):
         for t in ("panel_resources", "client_panel_bindings", "client_resource_bindings",
                   "client_usage_snapshots", "client_usage_history"):
             self.assertIsNotNone(c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone())
-        # migrations 19-20: StableVPN storefront and security indexes
         for t in ("svpn_users", "svpn_sessions", "svpn_plans", "svpn_orders",
                   "svpn_subscriptions", "svpn_settings", "svpn_rate_limits"):
             self.assertIsNotNone(c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (t,)).fetchone())
+        plan_cols = [r[1] for r in c.execute("PRAGMA table_info(svpn_plans)")]
+        self.assertIn("routing_json", plan_cols)
+        self.assertIsNotNone(c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='svpn_subscription_routes'"
+        ).fetchone())
 
     def test_m17_backfills_bindings_for_existing_clients(self):
         self.legacy_db()
@@ -86,7 +88,6 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(len(baks), 1)
         b = sqlite3.connect(os.path.join(self.dir.name, baks[0]))
         self.assertEqual(b.execute("SELECT COUNT(*) FROM clients").fetchone()[0], 1)
-        # the backup is the OLD schema (no request_id yet)
         self.assertNotIn("request_id", [r[1] for r in b.execute("PRAGMA table_info(audit)")])
         self.assertEqual(os.stat(os.path.join(self.dir.name, baks[0])).st_mode & 0o077, 0)
 
