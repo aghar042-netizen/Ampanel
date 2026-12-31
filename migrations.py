@@ -622,6 +622,14 @@ def _m_stablevpn_security_and_indexes(conn):
         conn.execute(sql)
 
 
+def _m21_admin_session_epoch(conn):
+    # Force existing admin browser sessions to reauthenticate once. The owner
+    # remains independent, and fresh admins start at generation zero.
+    if _table_exists(conn, "admins"):
+        add_column(conn, "admins", "session_epoch", "INTEGER NOT NULL DEFAULT 0")
+        conn.execute("UPDATE admins SET session_epoch=COALESCE(session_epoch,0)+1")
+
+
 MIGRATIONS = [
     (1, "baseline_v7", _m1_baseline),
     (2, "audit_context_and_indexes", _m2_audit_context_and_indexes),
@@ -643,6 +651,7 @@ MIGRATIONS = [
     (18, "unified_multi_panel_subscriptions", _m18_unified_multi_panel_subscriptions),
     (19, "stablevpn", _m_stablevpn),
     (20, "stablevpn_security_and_indexes", _m_stablevpn_security_and_indexes),
+    (21, "admin_session_epoch", _m21_admin_session_epoch),
 ]
 
 

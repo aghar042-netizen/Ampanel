@@ -79,11 +79,11 @@ class MigrationV10(unittest.TestCase):
             c.execute("INSERT INTO schema_migrations VALUES(?,?,0)", (v, f"m{v}"))
         c.commit(); c.close()
         # Only the additive migrations after version 10 are applied; existing rows stay as they were.
-        self.assertEqual(migrations.run(p), [11, 12, 13, 14, 15, 16, 17, 18])
+        self.assertEqual(migrations.run(p), [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21])
         self.assertEqual(len([f for f in os.listdir(d.name) if "premigrate" in f]), 1)
         self.assertEqual(sqlite3.connect(p).execute("SELECT name FROM panels").fetchall(), [("main",)])
         self.assertEqual(migrations.run(p), [])
-        self.assertEqual([m[0] for m in migrations.MIGRATIONS][-8:], [11, 12, 13, 14, 15, 16, 17, 18])
+        self.assertEqual([m[0] for m in migrations.MIGRATIONS][-11:], [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21])
         d.cleanup()
 
 

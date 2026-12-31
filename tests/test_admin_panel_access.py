@@ -191,5 +191,55 @@ class ResourceScopingTests(AccessBase):
         self.assertEqual(r.status_code, 200, r.get_json())
 
 
+class AdminLifecycleIntegrationTests(AccessBase):
+    def test_credit_and_admin_controls_across_both_http_panels(self):
+        ac = self.mk_admin(allowed=[f"{self.xui_pid}:1", f"{self.pg_pid}:g1"])
+        aid = self.grant(ac)
+        name = "stage2-live"
+        r = ac.post("/api/clients", json=dict(name=name, volume=10, days=30, assignments=[
+            dict(panel_id=self.pg_pid, rtype="group", ids=["1"]),
+            dict(panel_id=self.xui_pid, rtype="inbound", ids=["1"])]))
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual(self.pg.users[name]["status"],"active")
+        self.assertTrue(self.xui.client(name)["enable"])
+        r = ac.put("/api/clients/"+name,json={"volume":20})
+        self.assertEqual(r.status_code,200,r.get_json())
+        self.assertEqual(self.pg.users[name]["data_limit"],20*GB)
+        self.assertEqual(self.xui.client(name)["totalGB"],20*GB)
+        r = self.c.post(f"/api/admins/{aid}/credit",json={"mode":"set","amount_gb":0})
+        self.assertEqual(r.status_code,200,r.get_json())
+        self.assertEqual(r.get_json()["client_sync"]["disabled"],2,r.get_json())
+        self.assertEqual(self.pg.users[name]["status"],"disabled")
+        self.assertFalse(self.xui.client(name)["enable"])
+        self.assertEqual(ac.put("/api/clients/"+name,json={"enable":True}).status_code,403)
+        # Editing the expiration while credit is exhausted must not enable either remote client.
+        r=ac.put("/api/clients/"+name,json={"days":15})
+        self.assertEqual(r.status_code,200,r.get_json())
+        self.assertEqual(self.pg.users[name]["status"],"disabled")
+        self.assertFalse(self.xui.client(name)["enable"])
+        r=self.c.post(f"/api/admins/{aid}/credit",json={"mode":"add","amount_gb":5})
+        self.assertEqual(r.status_code,200,r.get_json())
+        self.assertEqual(r.get_json()["client_sync"]["enabled"],2,r.get_json())
+        self.assertEqual(self.pg.users[name]["status"],"active")
+        self.assertTrue(self.xui.client(name)["enable"])
+        # Explicitly inactive creation with no credit is really inactive on both providers.
+        self.c.post(f"/api/admins/{aid}/credit",json={"mode":"set","amount_gb":0})
+        r=ac.post("/api/clients",json=dict(name="stage2-inactive",volume=1,days=1,enable=False,
+            assignments=[dict(panel_id=self.pg_pid,rtype="group",ids=["1"]),
+                         dict(panel_id=self.xui_pid,rtype="inbound",ids=["1"])]))
+        self.assertEqual(r.status_code,200,r.get_json())
+        self.assertEqual(self.pg.users["stage2-inactive"]["status"],"disabled")
+        self.assertFalse(self.xui.client("stage2-inactive")["enable"])
+        # A manual disable while credit is depleted must survive a later top-up.
+        r=ac.put("/api/clients/"+name,json={"enable":False})
+        self.assertEqual(r.status_code,200,r.get_json())
+        r=self.c.post(f"/api/admins/{aid}/credit",json={"mode":"add","amount_gb":5})
+        self.assertEqual(r.status_code,200,r.get_json())
+        for client_name in (name,"stage2-inactive"):
+            self.assertEqual(self.pg.users[client_name]["status"],"disabled")
+            self.assertFalse(self.xui.client(client_name)["enable"])
+
+
+
 if __name__ == "__main__":
     unittest.main()

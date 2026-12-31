@@ -5,8 +5,7 @@ import json
 import secrets
 import threading
 import time
-from flask import Blueprint, request, jsonify, session, g
-from urllib.parse import quote
+from flask import Blueprint, request, jsonify, session, g, current_app
 
 def create_api_v1_bp(*, db, pwv, clients_list, clients_add, clients_edit, clients_del,
                      panel_row, inbounds, admin_allows, xui, audit, has_perm, effective_policy_for, GB, sales=None):
@@ -29,6 +28,9 @@ def create_api_v1_bp(*, db, pwv, clients_list, clients_add, clients_edit, client
     @bp.before_request
     def authenticate_api_key():
         nonlocal _last_cleanup
+        # A rejected API request must be just as cookie-less as a successful one.
+        # Mark it before *any* temporary session identity can be installed.
+        g.is_bot = True
         raw = request.headers.get("Authorization", "")
         if not raw.lower().startswith("bearer "):
             return _error("Bearer API key required", 401)
@@ -123,8 +125,15 @@ def create_api_v1_bp(*, db, pwv, clients_list, clients_add, clients_edit, client
         return response
 
     def _client_rows():
-        response = clients_list()
-        return response.get_json() if hasattr(response, "get_json") else response
+        response = current_app.make_response(clients_list())
+        if response.status_code >= 400:
+            return None, response
+        rows = response.get_json(silent=True)
+        if isinstance(rows, dict):
+            rows = rows.get("clients")
+        if not isinstance(rows, list):
+            return None, _error("Client list unavailable", 502)
+        return rows, None
 
     @bp.get("/system/info")
     def system_info():
@@ -168,16 +177,16 @@ def create_api_v1_bp(*, db, pwv, clients_list, clients_add, clients_edit, client
     def clients_get():
         denied = _require("clients_read")
         if denied: return denied
-        rows = _client_rows()
-        if not isinstance(rows, list):
-            return jsonify(ok=True, data=rows)
+        rows, denied = _client_rows()
+        if denied is not None: return denied
         return jsonify(ok=True, data=rows)
 
     @bp.get("/clients/<client_id>")
     def client_get(client_id):
         denied = _require("clients_read")
         if denied: return denied
-        rows = _client_rows()
+        rows, denied = _client_rows()
+        if denied is not None: return denied
         found = next((r for r in (rows or []) if str(r.get("email") or r.get("id")) == client_id), None)
         if not found:
             return _error("Client not found", 404)
@@ -236,9 +245,13 @@ def create_api_v1_bp(*, db, pwv, clients_list, clients_add, clients_edit, client
             return _error("Client not found", 404)
         if u["role"] != "owner" and not admin_allows(u["id"], row["panel_id"], row["inbound"]):
             return _error("Forbidden", 403)
-        rows = _client_rows()
+        rows, denied = _client_rows()
+        if denied is not None: return denied
         live = next((x for x in (rows or []) if str(x.get("email")) == client_id), {})
-        return jsonify(ok=True, client=dict(row), traffic={
+        detail = dict(row)
+        if u["role"] != "owner":
+            detail["coef"] = live.get("coef", 1.0)
+        return jsonify(ok=True, client=detail, traffic={
             "allocated_gb":row["volume"], "used_gb":live.get("used",0),
             "real_used_gb":live.get("real",0), "expiry_ms":row["expiry"],
             "enabled":live.get("enable",True)})
@@ -260,21 +273,12 @@ def create_api_v1_bp(*, db, pwv, clients_list, clients_add, clients_edit, client
             return _error("Client not found", 404)
         if u["role"] != "owner" and not admin_allows(u["id"], row["panel_id"], row["inbound"]):
             return _error("Forbidden", 403)
-        panel = panel_row(row["panel_id"])
-        if not panel:
-            return _error("Connected panel not found", 404)
-        try:
-            result = xui(panel, "POST", f"/panel/api/inbounds/{int(row['inbound'])}/resetClientTraffic/{quote(client_id, safe='')}")
-            data = result.json() if hasattr(result, "json") else {}
-            if not data.get("success"):
-                return _error(str(data.get("msg") or "Traffic reset failed")[:200], 502)
-            with db() as c:
-                c.execute("UPDATE admin_usage_state SET last_up=0,last_down=0,last_seen=? WHERE panel_id=? AND email=?",
-                          (int(time.time()), row["panel_id"], client_id))
-            audit("api_client_traffic_reset", client_id)
-            return jsonify(ok=True, message="Traffic reset")
-        except Exception:
-            return _error("Traffic reset failed", 502)
+        # Reuse the web panel handler so permissions, provider selection, multipanel
+        # resets and stale-snapshot accounting protections cannot diverge.
+        view = current_app.view_functions.get("client_traffic_reset")
+        if view is None:
+            return _error("Traffic reset unavailable", 501)
+        return view(client_id)
 
     @bp.get("/clients/<client_id>/configs")
     def client_configs(client_id):

@@ -28,6 +28,9 @@ class SettingsLayoutTest(unittest.TestCase):
         # On Windows shutil.which('node') may resolve to a .cmd/.bat shim, which
         # CreateProcess cannot launch directly (WinError 2). Route it through the
         # shell there so the check runs instead of erroring out.
-        r = subprocess.run("node -e " + subprocess.list2cmdline([JS]), cwd=HERE,
-                           capture_output=True, text=True, shell=(os.name == "nt"))
+        cmd = [shutil.which("node"), "-e", JS]
+        if os.name == "nt" and cmd[0].lower().endswith((".cmd", ".bat")):
+            cmd = subprocess.list2cmdline(cmd)
+        r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True,
+                           shell=isinstance(cmd, str))
         self.assertEqual(r.returncode, 0, r.stderr)

@@ -104,7 +104,7 @@ from flask.sessions import SecureCookieSessionInterface
 
 class _NoCookieForBot(SecureCookieSessionInterface):
     def save_session(self, app, session, response):
-        if g.get("is_bot"):
+        if g.get("is_bot") or request.path.startswith("/api/v1/"):
             return None
         return super().save_session(app, session, response)
 
@@ -305,6 +305,8 @@ with db() as c:
 
 migrations.run(DB)
 migrations.heal_schema(DB)
+with db() as c:
+    col(c, "admins", "session_epoch", "INTEGER NOT NULL DEFAULT 0")
 
 
 def storage_report():
@@ -840,19 +842,25 @@ def auth(owner=False):
             g.perms = None; g.limits = {}  # owner: unrestricted
             if u["role"] == "admin":
                 with db() as c:
-                    r = c.execute("SELECT active,pw,account_type,permissions FROM admins WHERE id=?", (u["id"],)).fetchone()
-                if not r or not r["active"] or u.get("v") != pwv(r["pw"]):
+                    r = c.execute("SELECT active,pw,account_type,permissions,username,session_epoch FROM admins WHERE id=?", (u["id"],)).fetchone()
+                if (not r or not r["active"] or u.get("v") != pwv(r["pw"]) or
+                        (not g.get("is_bot") and u.get("epoch", 0) != r["session_epoch"])):
                     session.clear()
                     return jsonify(error="نشست منقضی شد"), 401
                 if owner:
                     return jsonify(error="دسترسی ندارید"), 403
+                # Refresh the actor name and role after owner changes; never use
+                # stale names for audit logs or daily creation limits.
+                if u.get("name") != r["username"] or u.get("account_type") != r["account_type"]:
+                    session["u"] = dict(u, name=r["username"], account_type=r["account_type"])
                 # Fine-grained RBAC: catalog default -> owner's role defaults -> account overrides.
                 # Resolved once per request and cached on `g` for field-level checks in handlers.
                 g.perms, g.limits = effective_policy_for(r["account_type"], r["permissions"])
                 perm = core.permission_for(f.__name__)
                 if perm and not g.perms.get(perm, False):
                     return jsonify(error="این قابلیت برای حساب شما فعال نیست", permission=perm), 403
-            elif owner and u["role"] != "owner":
+            elif u["role"] != "owner":
+                session.clear()
                 return jsonify(error="دسترسی ندارید"), 403
             return f(*a, **k)
         return w
@@ -1256,7 +1264,7 @@ def login():
                 c.execute("UPDATE admins SET pw=? WHERE id=?", (newh, r["id"]))
             r = dict(r, pw=newh)
         session.clear(); session.permanent = False
-        session["u"] = {"role": "admin", "id": r["id"], "name": u, "v": pwv(r["pw"]), "account_type": r["account_type"] if "account_type" in r.keys() else "admin"}
+        session["u"] = {"role": "admin", "id": r["id"], "name": u, "v": pwv(r["pw"]), "epoch": int(r["session_epoch"] or 0), "account_type": r["account_type"]}
         with db() as c:
             c.execute("UPDATE admins SET last_login=? WHERE id=?", (int(time.time()), r["id"]))
     else:
@@ -1297,7 +1305,11 @@ def me():
         if not bool(out.get("can_set_client_coef")):
             out["coef"] = 1
         stored = out.get("permissions") or "{}"
-        out["inherits_role"] = not bool(json.loads(stored) if stored.strip().startswith("{") else {})
+        try:
+            parsed = json.loads(stored)
+        except (TypeError, ValueError):
+            parsed = {}
+        out["inherits_role"] = not bool(parsed)
         out["permissions"], out["limits"] = effective_policy_for(out.get("account_type"), stored)
     else:
         out["permissions"], out["limits"] = {k: True for k in core.PERMISSION_KEYS}, {}
@@ -1315,8 +1327,9 @@ def me_pw():
         r = c.execute("SELECT pw FROM admins WHERE id=?", (u["id"],)).fetchone()
         if not _pw_ok(r["pw"], str(d.get("old") or "")):
             return jsonify(error="رمز فعلی اشتباه"), 400
-        if len(new) < 8:
-            return jsonify(error="رمز جدید حداقل ۸ کاراکتر"), 400
+        pw_error = password_policy_error(new)
+        if pw_error:
+            return jsonify(error=pw_error), 400
         h = generate_password_hash(new)
         c.execute("UPDATE admins SET pw=? WHERE id=?", (h, u["id"]))
     session["u"] = dict(u, v=pwv(h))
@@ -2907,17 +2920,33 @@ def ensure_admin_group_mapping(conn, admin_id, panel_id, username):
 def parse_allowed(v):
     if v is None:
         return None
-    def _ok_key(x):
-        if not isinstance(x, str) or x.count(":") != 1:
-            return False
-        pid, rid = x.split(":")
-        if not pid.isdigit():
-            return False
-        # "pid:inbound" (3x-ui) or "pid:g<gid>" (PasarGuard group)
-        return rid.isdigit() or (rid.startswith("g") and rid[1:].isdigit())
-    if not isinstance(v, list) or not all(_ok_key(x) for x in v):
+    if not isinstance(v, list):
         raise ValueError
-    return json.dumps(sorted(set(v)))
+    keys = set()
+    for x in v:
+        if not isinstance(x, str) or x.count(":") != 1:
+            raise ValueError
+        pid, rid = x.split(":")
+        prefix, raw = ("g", rid[1:]) if rid.startswith("g") else ("", rid)
+        if not pid.isascii() or not raw.isascii() or not pid.isdigit() or not raw.isdigit():
+            raise ValueError
+        if not 0 < int(pid) <= 2_000_000_000 or not 0 < int(raw) <= 2_000_000_000:
+            raise ValueError
+        keys.add(f"{int(pid)}:{prefix}{int(raw)}")
+    return json.dumps(sorted(keys))
+
+
+def _decoded_allowed(raw):
+    """NULL is unrestricted; malformed stored JSON is denied, never unrestricted."""
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw)
+        if not isinstance(value, list):
+            return []
+        return json.loads(parse_allowed(value))
+    except (ValueError, TypeError, OverflowError):
+        return []
 
 
 _ADMIN_SYNC_LOCK = threading.Lock()
@@ -3111,7 +3140,7 @@ def admins_list():
     out = []
     for r in rows:
         x = dict(r)
-        x["allowed"] = json.loads(x["allowed"]) if x["allowed"] is not None else None
+        x["allowed"] = _decoded_allowed(x["allowed"])
         x["inbound_count"] = len(x["allowed"]) if isinstance(x["allowed"], list) else None   # None = همه اینباندها
         try: x["permissions"] = json.loads(x.get("permissions") or "{}")
         except Exception: x["permissions"] = {}
@@ -3257,17 +3286,54 @@ def password_policy_error(pw):
     return ("رمز باید این شرایط را داشته باشد: " + "، ".join(missing)) if missing else None
 
 
+def _admin_write_fields(d):
+    if not isinstance(d, dict):
+        raise ValueError("ساختار درخواست نامعتبر است")
+    out = dict(d)
+    for key, lo, hi in (("volume", 0, 1e9), ("coef", 0.000001, 1000), ("max_clients", 0, 1e6)):
+        if key in d:
+            try:
+                if isinstance(d[key], bool):
+                    raise ValueError
+                v = float(d[key])
+                if not math.isfinite(v) or not lo <= v <= hi or (key == "max_clients" and not v.is_integer()):
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"مقدار {key} نامعتبر است")
+            out[key] = int(v) if key == "max_clients" else v
+    for key in ("active", "can_set_client_coef"):
+        if key in d:
+            v = d[key]
+            if isinstance(v, str):
+                v = v.strip().lower()
+                if v in ("true", "1", "on", "yes"):
+                    v = True
+                elif v in ("false", "0", "off", "no"):
+                    v = False
+            if type(v) not in (int, bool, float) or v not in (0, 1):
+                raise ValueError(f"مقدار {key} نامعتبر است")
+            out[key] = bool(v)
+    if "permissions" in d and not isinstance(d["permissions"], dict):
+        raise ValueError("سطح دسترسی نامعتبر است")
+    if "account_type" in d and d["account_type"] not in core.ACCOUNT_TYPES:
+        raise ValueError("نوع حساب نامعتبر است")
+    return out
+
+
 @app.post("/api/admins")
 @auth(owner=True)
 def admins_add():
-    d = request.get_json(silent=True) or {}
+    try:
+        d = _admin_write_fields(request.get_json(silent=True))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     name = str(d.get("username") or "").strip()
     if not name or len(name) > 40:
         return jsonify(error="نام کاربری لازم است (حداکثر ۴۰ کاراکتر)"), 400
     pw_error = password_policy_error(d.get("password"))
     if pw_error:
         return jsonify(error=pw_error), 400
-    if name == OWNER_USER:
+    if name.casefold() == OWNER_USER.casefold():
         return jsonify(error="نام کاربری رزرو شده"), 400
     try:
         allowed = parse_allowed(d.get("allowed"))
@@ -3275,10 +3341,13 @@ def admins_add():
         return jsonify(error="فرمت اینباندهای مجاز نامعتبر"), 400
     try:
         with db() as c:
-            cur = c.execute("INSERT INTO admins(username,pw,coef,max_clients,volume,created_at,allowed,can_set_client_coef,account_type,permissions) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("SELECT 1 FROM admins WHERE username=? COLLATE NOCASE", (name,)).fetchone():
+                return jsonify(error="نام کاربری تکراری"), 400
+            cur = c.execute("INSERT INTO admins(username,pw,coef,max_clients,volume,created_at,allowed,can_set_client_coef,account_type,permissions,active) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                       (name, generate_password_hash(str(d["password"])),
                        num(d.get("coef", 1), 1, 0.000001, 1000), int(num(d.get("max_clients"), 0, 0, 1e6)), num(d.get("volume"), 0, 0, 1e9),
-                       int(time.time()), allowed, int(bool(d.get("can_set_client_coef", False))), "manager" if d.get("account_type") == "manager" else "admin", json.dumps(core.sanitize_policy(d.get("permissions"), partial=True), ensure_ascii=False)))
+                       int(time.time()), allowed, int(bool(d.get("can_set_client_coef", False))), "manager" if d.get("account_type") == "manager" else "admin", json.dumps(core.sanitize_policy(d.get("permissions"), partial=True), ensure_ascii=False), int(d.get("active", True))))
             for panel in c.execute("SELECT id FROM panels").fetchall():
                 ensure_admin_group_mapping(c, cur.lastrowid, panel["id"], name)
     except sqlite3.IntegrityError:
@@ -3298,10 +3367,21 @@ def _apply_admin_coef_to_clients(aid, coef):
             p = panel_row(int(r["panel_id"] or 0))
             if not p:
                 raise XErr("پنل کاربر پیدا نشد")
-            push_client(p, r["email"], int(r["inbound"] or 0),
-                        totalGB=_effective_quota_bytes(float(r["volume"] or 0), coef))
+            quota = _effective_quota_bytes(float(r["volume"] or 0), coef)
+            if str(p.get("ptype") or "xui").lower() == "pasarguard":
+                bindings = _mp_bound_panels(r["email"])
+                remote_id = next((b["remote_id"] for b in bindings if b["panel_id"] == p["id"]), "")
+                if PM.provider(p["id"]).update_user(r["email"], remote_id, quota_bytes=quota) is False:
+                    raise XErr("تغییر حجم پاسارگارد تأیید نشد")
+            elif push_client(p, r["email"], int(r["inbound"] or 0), totalGB=quota) == "pending":
+                raise XErr("تغییر حجم پنل هنوز تأیید نشده است")
+            fanout = _mp_fanout(r["email"], exclude_pid=p["id"], quota_bytes=quota)
             with db() as c:
-                c.execute("UPDATE clients SET coef=? WHERE email=?", (coef, r["email"]))
+                c.execute("UPDATE clients SET coef=? WHERE email=? AND admin_id=?", (coef, r["email"], aid))
+            failed = {k:v.get("error","") for k,v in fanout.items() if not v["ok"]}
+            if failed:
+                out["failed"].append({"email":r["email"], "panels":failed, "error":"بعضی پنل‌های فرعی به‌روزرسانی نشدند"})
+                continue
             out["updated"] += 1
         except Exception as e:
             out["failed"].append({"email": r["email"], "error": str(e)[:200]})
@@ -3311,7 +3391,10 @@ def _apply_admin_coef_to_clients(aid, coef):
 @app.put("/api/admins/<int:i>")
 @auth(owner=True)
 def admins_edit(i):
-    d = request.get_json(silent=True) or {}
+    try:
+        d = _admin_write_fields(request.get_json(silent=True))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     # Password is immutable during ordinary edits. Only a non-empty, explicitly
     # supplied new password may replace the stored hash. Never hash blank/autofill data.
     new_password = str(d.get("password") or "").strip() if "password" in d else ""
@@ -3320,14 +3403,15 @@ def admins_edit(i):
         if pw_error:
             return jsonify(error=pw_error), 400
     new_username = str(d.get("username") or "").strip() if "username" in d else None
-    if new_username is not None and (not new_username or len(new_username) > 40 or new_username == OWNER_USER):
+    if new_username is not None and (not new_username or len(new_username) > 40 or new_username.casefold() == OWNER_USER.casefold()):
         return jsonify(error="نام کاربری نامعتبر یا رزرو شده است"), 400
     try:
         allowed = parse_allowed(d["allowed"]) if "allowed" in d else False
     except ValueError:
         return jsonify(error="فرمت نامعتبر"), 400
     with db() as c:
-        old = c.execute("SELECT username,allowed,coef,can_set_client_coef FROM admins WHERE id=?", (i,)).fetchone()
+        c.execute("BEGIN IMMEDIATE")
+        old = c.execute("SELECT username,allowed,coef,can_set_client_coef,volume,active FROM admins WHERE id=?", (i,)).fetchone()
         if not old:
             return jsonify(error="ادمین پیدا نشد"), 404
         if new_username is not None and new_username != old["username"]:
@@ -3339,11 +3423,17 @@ def admins_edit(i):
             c.execute("""UPDATE panel_admin_groups SET group_name=?,sync_status='pending',updated_at=?
                          WHERE admin_id=?""", (new_username, now, i))
         if "volume" in d:
-            c.execute("UPDATE admins SET volume=? WHERE id=?", (num(d["volume"], 0, 0, 1e9), i))
+            before, after = float(old["volume"] or 0), round(d["volume"], 6)
+            c.execute("UPDATE admins SET volume=? WHERE id=?", (after, i))
+            if abs(after - before) > 1e-9:
+                c.execute("INSERT INTO admin_credit_log(ts,admin_id,delta_gb,balance_before,balance_after,kind,note,by_user) VALUES(?,?,?,?,?,?,?,?)",
+                          (int(time.time()), i, round(after-before,6), before, after, "manual_set", "admin_edit", session["u"]["name"]))
         if "coef" in d:
             c.execute("UPDATE admins SET coef=? WHERE id=?", (num(d["coef"], 1, 0.000001, 1000), i))
         if "active" in d:
-            c.execute("UPDATE admins SET active=? WHERE id=?", (int(bool(d["active"])), i))
+            # Deactivation revokes all old browser sessions even if the account is later re-enabled.
+            c.execute("UPDATE admins SET active=?,session_epoch=session_epoch+? WHERE id=?",
+                      (int(d["active"]), int(bool(old["active"]) and not d["active"]), i))
         if "can_set_client_coef" in d:
             c.execute("UPDATE admins SET can_set_client_coef=? WHERE id=?", (int(bool(d["can_set_client_coef"])), i))
         if "account_type" in d:
@@ -3397,12 +3487,12 @@ def admins_sync_inbounds(i):
 @auth(owner=True)
 def admins_del(i):
     with db() as c:
-        target = c.execute("SELECT id FROM admins WHERE id=?", (i,)).fetchone()
+        target = c.execute("SELECT id,active FROM admins WHERE id=?", (i,)).fetchone()
         if not target:
             return jsonify(error="ادمین پیدا نشد"), 404
         if i == session.get("u", {}).get("id"):
             return jsonify(error="نمی‌توانید حساب فعلی را حذف کنید"), 400
-        if c.execute("SELECT COUNT(*) FROM admins WHERE active=1").fetchone()[0] <= 1:
+        if target["active"] and c.execute("SELECT COUNT(*) FROM admins WHERE active=1").fetchone()[0] <= 1:
             return jsonify(error="حذف آخرین ادمین فعال مجاز نیست"), 400
         owned_rows = [dict(r) for r in c.execute("SELECT email,panel_id,inbound FROM clients WHERE admin_id=?", (i,))]
     # The admin's clients go to the owner (no admin). Under the usage lock, so the poller cannot
@@ -3452,7 +3542,7 @@ def admin_allows(admin_id, panel_id, inbound_id):
     if row["allowed"] is None:
         return True
     try:
-        allowed = json.loads(row["allowed"] or "[]")
+        allowed = _decoded_allowed(row["allowed"])
         return f"{int(panel_id)}:{int(inbound_id)}" in allowed
     except (TypeError, ValueError, json.JSONDecodeError):
         return False
@@ -3467,7 +3557,7 @@ def admin_allows_group(admin_id, panel_id, group_id):
     if row["allowed"] is None:
         return True
     try:
-        allowed = json.loads(row["allowed"] or "[]")
+        allowed = _decoded_allowed(row["allowed"])
         return f"{int(panel_id)}:g{int(group_id)}" in allowed
     except (TypeError, ValueError, json.JSONDecodeError):
         return False
@@ -3711,7 +3801,13 @@ def _pg_is_recent(value, now):
         return False
     if at.tzinfo is None:
         at = at.replace(tzinfo=timezone.utc)
-    return now - at.timestamp() <= PG_ONLINE_WINDOW
+    return 0 <= now - at.timestamp() <= PG_ONLINE_WINDOW
+
+
+def _pg_online_names(users):
+    now = time.time()
+    return {str(u["username"]) for u in users
+            if isinstance(u, dict) and u.get("username") and _pg_is_recent(u.get("online_at"), now)}
 
 
 def online_emails(p):
@@ -3927,6 +4023,7 @@ def _xui_prov_create(p, *, username, quota_bytes=0, expire_ms=0, inbound_ids=(),
     subid = secrets.token_hex(8)
     uid = str(custom_uuid) if custom_uuid else str(uuid.uuid4())
     ex = dict(extra or {})
+    ex["enable"] = str(status) != "disabled"
     cl = _build_client_payload(uid, str(username), (int(quota_bytes) or 0) / GB,
                                int(expire_ms or 0), subid, "", ex)
     if mod:
@@ -3943,9 +4040,13 @@ def _xui_prov_update(p, username, quota_bytes=None, expire_ms=None, enabled=None
     """Partial client update through the existing push_client pipeline."""
     with db() as c:
         r = c.execute("SELECT * FROM clients WHERE email=?", (str(username),)).fetchone()
+        resource = c.execute("SELECT rid FROM client_resource_bindings WHERE email=? AND panel_id=? AND rtype='inbound' ORDER BY rid LIMIT 1",
+                             (str(username), p["id"])).fetchone()
     ib0 = None
-    if r:
+    if r and int(r["panel_id"] or 0) == p["id"]:
         ib0 = int(r["inbound"] or 0) or None
+    if ib0 is None and resource:
+        ib0 = int(resource["rid"])
     if ib0 is None and inbound_ids:
         ib0 = int(inbound_ids[0])
     if ib0 is None:
@@ -3977,11 +4078,27 @@ def _xui_prov_delete(p, username, remote_id=""):
 
 def _xui_prov_reset(p, username, remote_id=""):
     with db() as c:
-        r = c.execute("SELECT inbound FROM clients WHERE email=?", (str(username),)).fetchone()
-    ib = int(r["inbound"]) if r and r["inbound"] else 0
-    xui(p, "POST", f"/panel/api/clients/resetStats/{quote(str(username), safe='')}",
-        json={"id": str(username), "inbound_id": ib})
-    return True
+        r = c.execute("SELECT inbound,panel_id FROM clients WHERE email=?", (str(username),)).fetchone()
+        ids = [row["rid"] for row in c.execute(
+            "SELECT rid FROM client_resource_bindings WHERE email=? AND panel_id=? AND rtype='inbound'",
+            (str(username), p["id"]))]
+    if r and r["panel_id"] == p["id"] and r["inbound"]:
+        ids.append(r["inbound"])
+    qe = quote(str(username), safe="")
+    # Prefer the global client endpoint; older 3x-ui releases have inbound endpoints.
+    paths = [f"/panel/api/clients/resetTraffic/{qe}", f"/panel/api/clients/resetStats/{qe}"]
+    for ib in sorted(_int_ids(ids)):
+        if ib > 0:
+            paths.append(f"/panel/api/inbounds/{ib}/resetClientTraffic/{qe}")
+    for path in paths:
+        try:
+            kwargs = {"json": {"id": str(username), "inbound_id": next(iter(sorted(_int_ids(ids))), 0)}} if "/resetStats/" in path else {}
+            result = jx(xui(p, "POST", path, **kwargs))
+            if isinstance(result, dict) and result.get("success"):
+                return True
+        except XErr:
+            continue
+    raise _providers.PanelProviderError("ریست ترافیک روی پنل 3x-ui ناموفق بود")
 
 
 def _xui_prov_rename(p, username, new_username):
@@ -4103,9 +4220,7 @@ def _pg_panel_fetch(pid):
         c.execute("UPDATE panels SET last_ok_at=? WHERE id=?", (int(time.time()), pid))
     return dict(status="connected", error=None, error_type=None, clients=clients,
                 inbound_names={r["rid"]: r["name"] for r in resources},
-                online=sorted((str(u["username"]) for u in users
-                               if u.get("username") and _pg_is_recent(u.get("online_at"), time.time())),
-                              key=str.casefold),
+                online=sorted(_pg_online_names(users), key=str.casefold),
                 online_error=None, endpoints=eps, warnings=[],
                 disabled_inbounds=[int(g) for g in disabled_groups if str(g).isdigit()],
                 inbound_totals={}, source="pasarguard",
@@ -4239,9 +4354,12 @@ def _account_one_client(c, pid, email, remote, snap_ts, known_inbounds, now, ass
         down = max(0, int(remote.get("down") or 0))
     except (TypeError, ValueError, OverflowError):
         return dict(status="skipped", reason="invalid_counters", email=email)
-    # Owner is stored per client e-mail (clients.email is the key) and applies to every panel
-    # the client lives on, so the lookup must not depend on the panel and must ignore case.
-    cl = c.execute("SELECT email,admin_id,inbound,inbounds,coef FROM clients WHERE lower(email)=lower(?)", (email,)).fetchone()
+    # Same names on unrelated panels are not evidence of common ownership;
+    # only the primary panel and explicit bindings may charge this administrator.
+    cl = c.execute("""SELECT email,admin_id,inbound,inbounds,coef FROM clients
+                    WHERE lower(email)=lower(?) AND (panel_id=? OR EXISTS
+                        (SELECT 1 FROM client_panel_bindings b WHERE lower(b.email)=lower(clients.email) AND b.panel_id=?))""",
+                   (email,pid,pid)).fetchone()
     if not cl or not int(cl["admin_id"] or 0):
         # No admin now: advance an existing baseline so traffic used while unowned is never
         # billed to whichever admin the client is assigned to later.
@@ -4332,7 +4450,8 @@ def _account_panel_usage(panel_id, snapshot, assign_bill=False):
     worker restarts idempotent.  Failed/stale snapshots are ignored entirely.
     """
     empty = {"processed": 0, "charged_gb": 0.0, "held": 0, "skipped": 0}
-    if not isinstance(snapshot, dict) or snapshot.get("status") == "error" or snapshot.get("stale"):
+    if (not isinstance(snapshot, dict) or snapshot.get("status") != "connected" or snapshot.get("stale")
+            or snapshot.get("dirty") or snapshot.get("refreshing") or snapshot.get("warnings")):
         return empty
     clients = snapshot.get("clients") or {}
     try:
@@ -4448,24 +4567,29 @@ def _transfer_client_billing(pid, email, old_aid, new_aid, touched=None):
     touched = set() if touched is None else touched
     now = int(time.time())
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        pids = {int(pid)} | {int(r[0]) for r in c.execute(
+            "SELECT panel_id FROM client_panel_bindings WHERE lower(email)=lower(?)", (email,))}
         if old_aid:
             _refund_client_usage(c, old_aid, email, f"انتقال کاربر {email} از ادمین {old_aid}")
             touched.add(old_aid)
-        row = c.execute("SELECT seq FROM admin_usage_state WHERE panel_id=? AND email=?", (pid, email)).fetchone()
-        seq = int(row["seq"] or 0) if row else 0
-        if new_aid:
-            c.execute("""INSERT INTO admin_usage_state(panel_id,email,admin_id,last_up,last_down,last_seen,seq,snap_ts)
-                         VALUES(?,?,?,0,0,?,?,0)
-                         ON CONFLICT(panel_id,email) DO UPDATE SET admin_id=excluded.admin_id,last_up=0,last_down=0,
-                         last_seen=excluded.last_seen,seq=excluded.seq,snap_ts=0""",
-                      (pid, email, new_aid, now, seq + 1))
-            touched.add(new_aid)
-        else:
-            c.execute("DELETE FROM admin_usage_state WHERE panel_id=? AND email=?", (pid, email))
+        for panel_id in sorted(pids):
+            row = c.execute("SELECT seq FROM admin_usage_state WHERE panel_id=? AND email=?", (panel_id, email)).fetchone()
+            seq = int(row["seq"] or 0) if row else 0
+            if new_aid:
+                c.execute("""INSERT INTO admin_usage_state(panel_id,email,admin_id,last_up,last_down,last_seen,seq,snap_ts)
+                             VALUES(?,?,?,0,0,?,?,0)
+                             ON CONFLICT(panel_id,email) DO UPDATE SET admin_id=excluded.admin_id,last_up=0,last_down=0,
+                             last_seen=excluded.last_seen,seq=excluded.seq,snap_ts=0""",
+                          (panel_id, email, new_aid, now, seq + 1))
+                touched.add(new_aid)
+            else:
+                c.execute("DELETE FROM admin_usage_state WHERE panel_id=? AND email=?", (panel_id, email))
     if new_aid:
-        sub = _single_client_snapshot(pid, email)
-        if sub:
-            _account_panel_usage(pid, sub)
+        for panel_id in sorted(pids):
+            sub = _single_client_snapshot(panel_id, email)
+            if sub:
+                _account_panel_usage(panel_id, sub)
     return touched
 
 
@@ -5277,7 +5401,7 @@ def _online_hits(onl, pids, email, pnames):
 
 def _ib_names(rem, pid, ids):
     m = rem.get(pid) or {}
-    return [m.get(i, str(i)) for i in ids if i]
+    return [m.get(i, m.get(str(i), str(i))) for i in ids if i]
 
 
 def _reconcile_deleted_panel_clients(pid, snap):
@@ -5290,7 +5414,9 @@ def _reconcile_deleted_panel_clients(pid, snap):
     """
     if not snap or snap.get("status") != "connected" or snap.get("stale") or snap.get("dirty"):
         return 0
-    if not snap.get("last_sync"):
+    if not snap.get("last_sync") or not isinstance(snap.get("clients"), dict) or snap.get("warnings"):
+        return 0
+    if any(not isinstance(client, dict) for client in snap["clients"].values()):
         return 0
     present = {str(v.get("email") or k).strip().casefold()
                for k, v in (snap.get("clients") or {}).items()
@@ -5299,8 +5425,14 @@ def _reconcile_deleted_panel_clients(pid, snap):
     removed = []
     with db() as c:
         # Include both legacy primary rows and modern multi-panel bindings.
-        local_rows = c.execute("SELECT email FROM clients WHERE panel_id=?", (pid,)).fetchall()
-        bound_rows = c.execute("SELECT email FROM client_panel_bindings WHERE panel_id=?", (pid,)).fetchall()
+        # A snapshot predating a write or an unresolved binding cannot prove deletion.
+        local_rows = c.execute("""SELECT email FROM clients WHERE panel_id=? AND COALESCE(created_at,0)<?
+            AND NOT EXISTS (SELECT 1 FROM client_panel_bindings b WHERE b.panel_id=? AND lower(b.email)=lower(clients.email)
+                AND (b.status!='synced' OR COALESCE(b.created_at,0)>=? OR COALESCE(b.synced_at,0)>=?))""",
+                               (pid, snap["last_sync"], pid, snap["last_sync"], snap["last_sync"])).fetchall()
+        bound_rows = c.execute("""SELECT email FROM client_panel_bindings WHERE panel_id=? AND status='synced'
+                                  AND COALESCE(created_at,0)<? AND COALESCE(synced_at,0)<?""",
+                               (pid, snap["last_sync"], snap["last_sync"])).fetchall()
         candidates = {str(r["email"] or "").strip() for r in [*local_rows, *bound_rows]
                       if str(r["email"] or "").strip()}
         missing = [email for email in candidates if email.casefold() not in present]
@@ -5316,8 +5448,8 @@ def _reconcile_deleted_panel_clients(pid, snap):
                 replacement = c.execute("""SELECT b.panel_id,b.remote_id,r.rtype,r.rid
                     FROM client_panel_bindings b
                     LEFT JOIN client_resource_bindings r ON r.email=b.email AND r.panel_id=b.panel_id
-                    WHERE lower(b.email)=lower(?) AND b.status IN ('synced','pending')
-                    ORDER BY CASE WHEN b.status='synced' THEN 0 ELSE 1 END,b.panel_id LIMIT 1""", (email,)).fetchone()
+                    WHERE lower(b.email)=lower(?) AND b.status IN ('synced','pending','error')
+                    ORDER BY CASE b.status WHEN 'synced' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,b.panel_id LIMIT 1""", (email,)).fetchone()
                 if replacement:
                     rid = str(replacement["rid"] or "")
                     rtype = str(replacement["rtype"] or "inbound")
@@ -5369,6 +5501,12 @@ def _merge_links(rows):
     return [merged[i] for i in sorted(merged)]
 
 
+def _split_res(ptype, ids):
+    count = len(ids)
+    is_pg = str(ptype or "").lower() == "pasarguard"
+    return {"group_count": count if is_pg else 0, "xui_inbound_count": 0 if is_pg else count}
+
+
 def _fold_same_name(rows):
     """One row per user name: the same user on several panels is listed once, usage summed."""
     groups = {}
@@ -5379,8 +5517,9 @@ def _fold_same_name(rows):
         main = dict(next((r for r in g if not r["external"]), g[0]))
         if len(g) > 1:
             main["panel"] = " + ".join(dict.fromkeys(str(r["panel"]) for r in g))
-            for k in ("used", "real", "inbound_count"):
+            for k in ("used", "real", "inbound_count", "group_count", "xui_inbound_count"):
                 main[k] = sum(r.get(k) or 0 for r in g)
+            main["inbound_names"] = list(dict.fromkeys(name for r in g for name in (r.get("inbound_names") or [])))
             main["panels"] = _merge_links(g)
             main["online"] = True if any(r.get("online") for r in g) else main.get("online")
             main["online_panels"] = list({p["id"]: p for r in g for p in r.get("online_panels") or []}.values())
@@ -5412,6 +5551,9 @@ def clients_list():
         bound = {}  # email -> {panel id: binding status}
         for r in c.execute("SELECT email, panel_id, status FROM client_panel_bindings WHERE status IN ('synced','pending','error')"):
             bound.setdefault(str(r["email"]).casefold(), {})[r["panel_id"]] = r["status"]
+        # An admin's secondary panels are relevant even when no primary client is registered there.
+        for row in rows:
+            pids.update(bound.get(str(row["email"]).strip().casefold(), {}))
     snaps, states, names = {}, {}, {}
     for pid in sorted(x for x in pids if x in pnames):
         names[pid] = pnames[pid]
@@ -5424,6 +5566,9 @@ def clients_list():
     if is_owner:
         with db() as c:
             rows = c.execute(q).fetchall()
+            bound = {}
+            for b in c.execute("SELECT email,panel_id,status FROM client_panel_bindings WHERE status IN ('synced','pending','error')"):
+                bound.setdefault(str(b["email"]).casefold(), {})[b["panel_id"]] = b["status"]
     remote, rem, onl, off_ibs = {}, {}, {}, {}
     for pid, sn in snaps.items():
         # Index by case-folded email: 3x-ui forks sometimes change email casing
@@ -5469,41 +5614,58 @@ def clients_list():
             stored_ibs = _int_ids(json.loads(r["inbounds"] or "[]"))
         except (ValueError, TypeError):
             stored_ibs = []
-        client_ibs = [x for x in (s.get("ibs") or stored_ibs or [r["inbound"]]) if x not in off_ibs.get(r["panel_id"], ())]
+        client_ibs = [x for x in (s.get("ibs") or stored_ibs or [r["inbound"]]) if x and x not in off_ibs.get(r["panel_id"], ())]
         # Do not expose the owner's inherited admin multiplier to an admin
         # who is not allowed to manage per-client coefficients. Keep the real
         # coefficient in storage for billing; only mask the API representation.
         visible_coef = float(r["coef"] if r["coef"] is not None else 1)
         if not is_owner and not admin_can_view_client_coef:
             visible_coef = 1.0
-        disp_quota, disp_used = _display_quota_used(r["volume"], r["coef"], real, s.get("total") or 0)
         ekey = str(r["email"] or "").strip().casefold()
         links = bound.get(ekey, {})
         user_pids = {r["panel_id"]} | set(links)
+        all_inbound_names = _ib_names(rem, r["panel_id"], client_ibs)
+        resource_count = len(client_ibs)
+        group_count = resource_count if r["panel_id"] in pg_ids else 0
+        seen_remote = [s] if s and not s.get("online_only") else []
+        for secondary in sorted(user_pids - {r["panel_id"]}):
+            secondary_row = remote.get(secondary, {}).get(ekey)
+            if not secondary_row or secondary_row.get("online_only"):
+                continue
+            seen_remote.append(secondary_row)
+            real += (secondary_row.get("up") or 0) + (secondary_row.get("down") or 0)
+            ids = [i for i in (secondary_row.get("ibs") or [secondary_row.get("inbound")])
+                   if i and i not in off_ibs.get(secondary, ())]
+            all_inbound_names.extend(_ib_names(rem, secondary, ids))
+            resource_count += len(ids)
+            if secondary in pg_ids:
+                group_count += len(ids)
+        disp_quota, disp_used = _display_quota_used(r["volume"], r["coef"], real, s.get("total") or 0)
         # آنلاین بودن روی همهٔ پنل‌های متصلِ کاربر بررسی می‌شود، نه فقط پنل اصلی.
         onl_hits = _online_hits(onl, user_pids, r["email"], pnames)
         out.append(dict(panels=[dict(id=i, name=pnames[i], pg=i in pg_ids,
                                      state=_link_state(snaps.get(i), remote.get(i), ekey, links.get(i)))
                                 for i in sorted(x for x in user_pids if x in pnames)],
-                        email=r["email"], admin=r["admin"] or "مالک", panel=r["panel"] or "-",
+                        email=r["email"], admin=r["admin"] or "مالک", panel=" + ".join(pnames[pid] for pid in sorted(user_pids) if pid in pnames) or r["panel"] or "-",
                         inbound=r["inbound"], volume=r["volume"], coef=visible_coef,
                         admin_id=r["admin_id"], panel_id=r["panel_id"],
                         created=r["created_at"] or 0, seq=r["seq"],
-                        sub=f"{sub_pfx}{_sub_path_id(dict(r))}" if _sub_path_id(dict(r)) else "",
+                        sub=f"{sub_pfx}{_sub_path_id(dict(r))}" if _sub_path_id(dict(r)) and has_perm("view_sub_links") else "",
                         sub_local_warning=base_is_local,
                         used=disp_used, real=real / GB,
                         # حجم نمایشی = همان حجم فروخته‌شده (بدون اعمال ضریب)؛ سهمیهٔ واقعی 3x-ui جدا برگردانده می‌شود.
                         panel_volume=round(disp_quota, 2),
                         real_panel_volume=(round(s.get("total", 0) / GB, 2) if s.get("total") else
                                            round(_effective_quota_gb(r["volume"] or 0, r["coef"] if r["coef"] is not None else 1), 2)),
-                        expiry=s.get("expiryTime", r["expiry"]), enable=s.get("enable", True),
+                        expiry=s.get("expiryTime", r["expiry"]), enable=all(x.get("enable", True) for x in seen_remote),
                         offline=data in ("error", "stale"), data_state=data, external=False,
                         online=True if onl_hits else _is_online(onl, r["panel_id"], r["email"]),
                         online_panels=onl_hits,
-                        inbound_names=_ib_names(rem, r["panel_id"], client_ibs),
-                        inbound_count=len(client_ibs)))
+                        inbound_names=list(dict.fromkeys(all_inbound_names)),
+                        inbound_count=resource_count, group_count=group_count, xui_inbound_count=resource_count-group_count))
     if is_owner:
-        local = {(r["panel_id"], str(r["email"] or "").strip().casefold()) for r in rows}
+        local = {(pid, key) for r in rows for key in [str(r["email"] or "").strip().casefold()]
+                 for pid in ({r["panel_id"]} | set(bound.get(key, {})))}
         with db() as c:
             external_coefs = {(int(x["panel_id"]), x["email"]): float(x["coef"] or 1)
                               for x in c.execute("SELECT panel_id,email,coef FROM external_client_coefficients")}
@@ -5532,7 +5694,8 @@ def clients_list():
                                     online=_is_online(onl, pid, em),
                                     online_panels=_online_hits(onl, [pid], em, names),
                                     inbound_names=_ib_names(rem, pid, [x for x in (s.get("ibs") or [s["inbound"]]) if x not in off_ibs.get(pid, ())]),
-                                    inbound_count=len([x for x in (s.get("ibs") or [s["inbound"]]) if x not in off_ibs.get(pid, ())])))
+                                    inbound_count=len([x for x in (s.get("ibs") or [s["inbound"]]) if x and x not in off_ibs.get(pid, ())]),
+                                    **_split_res("pasarguard" if pid in pg_ids else "xui", [x for x in (s.get("ibs") or [s["inbound"]]) if x and x not in off_ibs.get(pid, ())])))
     if is_owner:
         out = _fold_same_name(out)
     if request.args.get("meta"):
@@ -5551,7 +5714,10 @@ def clients_refresh():
         if u["role"] == "owner":
             allowed = {r["id"] for r in c.execute("SELECT id FROM panels")}
         else:
-            allowed = {r["panel_id"] for r in c.execute("SELECT DISTINCT panel_id FROM clients WHERE admin_id=?", (u["id"],))}
+            allowed = {r["panel_id"] for r in c.execute(
+                """SELECT DISTINCT panel_id FROM clients WHERE admin_id=?
+                   UNION SELECT b.panel_id FROM client_panel_bindings b
+                   JOIN clients cl ON cl.email=b.email WHERE cl.admin_id=?""", (u["id"], u["id"]))}
     want = body.get("panel")
     targets = sorted(allowed) if want in (None, "", 0) else [int(num(want))] if int(num(want)) in allowed else []
     if not targets:
@@ -7754,13 +7920,10 @@ def _add_client_legacy(p, cl, ib):
 def _admin_allowed_raw(admin_id):
     with db() as c:
         r = c.execute("SELECT allowed FROM admins WHERE id=? AND active=1", (int(admin_id),)).fetchone()
-    if not r or r["allowed"] is None:
-        return None
-    try:
-        v = json.loads(r["allowed"] or "[]")
-        return set(v) if isinstance(v, list) else set()
-    except (TypeError, ValueError):
+    if not r:
         return set()
+    value = _decoded_allowed(r["allowed"])
+    return None if value is None else set(value)
 
 
 def _panel_resources_once(pid):
@@ -7791,6 +7954,10 @@ def _assignment_panel_errors(assigns, u):
             return f"پنل «{p['name']}» از نوع PasarGuard نیست؛ Group فقط برای پاسارگارد معتبر است", 400
         if rtype == "inbound" and ptype != "xui":
             return f"پنل «{p['name']}» از نوع 3x-ui نیست؛ Inbound فقط برای 3x-ui معتبر است", 400
+        if u["role"] == "admin":
+            allowed = _admin_allowed_raw(u["id"])
+            if allowed is not None and any(f"{pid}:{'g' if rtype == 'group' else ''}{x}" not in allowed for x in ids):
+                return f"به منابع پنل «{p['name']}» دسترسی ندارید", 403
         try:
             resources = _panel_resources_once(pid)
         except _providers.PanelProviderError as e:
@@ -7806,13 +7973,6 @@ def _assignment_panel_errors(assigns, u):
         if bad:
             return (f"پنل «{p['name']}»: منابع نامعتبر: {'، '.join(bad[:8])}. "
                     f"این پنل {len(resources)} منبع برگرداند."), 400
-        if u["role"] == "admin":
-            allowed = _admin_allowed_raw(u["id"])
-            if allowed is not None:
-                for x in ids:
-                    key = f"{pid}:g{x}" if rtype == "group" else f"{pid}:{x}"
-                    if key not in allowed:
-                        return f"به منابع پنل «{p['name']}» (ID {x}) دسترسی ندارید", 403
     return "", 200
 
 
@@ -7955,12 +8115,24 @@ def _clients_add_multi(d, u, name, vol, coef, days):
         xui_ib_json = json.dumps([int(x) for x in primary["ids"]])
 
     with db() as c:
-        if c.execute("SELECT 1 FROM clients WHERE email=?", (name,)).fetchone():
+        c.execute("BEGIN IMMEDIATE")
+        if c.execute("SELECT 1 FROM clients WHERE lower(email)=lower(?)", (name,)).fetchone():
             return jsonify(error=f"کاربری با نام «{name}» وجود دارد"), 400
+        if c.execute("SELECT 1 FROM clients WHERE sub_id=? OR sub_token=?", (subid, subid)).fetchone():
+            return jsonify(error="شناسه اشتراک تکراری است"), 409
         if u["role"] == "admin":
-            a = c.execute("""SELECT max_clients,volume,
+            a = c.execute("""SELECT max_clients,volume,allowed,
                 (SELECT COUNT(*) FROM clients WHERE admin_id=a.id) n
-                FROM admins a WHERE id=?""", (aid,)).fetchone()
+                FROM admins a WHERE id=? AND active=1""", (aid,)).fetchone()
+            if not a:
+                return jsonify(error="حساب ادمین فعال نیست"), 403
+            allowed = _decoded_allowed(a["allowed"])
+            if allowed is not None and any(
+                    f"{entry['panel_id']}:{'g' if entry['rtype']=='group' else ''}{rid}" not in allowed
+                    for entry in assigns for rid in entry["ids"]):
+                return jsonify(error="دسترسی ادمین به منابع پنل تغییر کرده است"), 403
+            if float(a["volume"] or 0) <= 1e-9 and enable:
+                return jsonify(error="اعتبار ادمین صفر است"), 403
             if a["max_clients"] and a["n"] + 1 > a["max_clients"]:
                 return jsonify(error="به سقف تعداد کاربر رسیده‌اید"), 400
         c.execute("INSERT INTO clients(email,admin_id,inbound,uid,volume,coef,expiry,panel_id,inbounds,sub_id,sub_token,created_at,group_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -8126,7 +8298,9 @@ def _mp_fanout(email, exclude_pid=None, *, quota_bytes=None, expire_ms=None, ena
             if delete:
                 prov.delete_user(email, b["remote_id"])
             elif reset_traffic:
-                prov.reset_user_traffic(email, b["remote_id"])
+                if not prov.reset_user_traffic(email, b["remote_id"]):
+                    raise _providers.PanelProviderError("ریست ترافیک روی پنل ناموفق بود")
+                _reset_usage_baseline(email, pid)
             elif rename_to:
                 res = prov.rename_user(email, b["remote_id"], new_username=rename_to)
                 if isinstance(res, dict):        # مهاجرت create+delete (پاسارگارد) → هویت ریموت عوض می‌شود
@@ -8189,8 +8363,6 @@ def _reconcile_admin_credit_clients(admin_id):
         else:
             clients = [dict(r) for r in c.execute(
                 "SELECT email,panel_id,uid FROM clients WHERE admin_id=?", (aid,))]
-            already_disabled = {(str(r["email"]), int(r["panel_id"])) for r in c.execute(
-                "SELECT email,panel_id FROM admin_credit_disabled_clients WHERE admin_id=?", (aid,))}
             targets = []
             for cl in clients:
                 bindings = [dict(r) for r in c.execute(
@@ -8199,8 +8371,6 @@ def _reconcile_admin_credit_clients(admin_id):
                     bindings.append(dict(panel_id=int(cl["panel_id"]), remote_id=str(cl.get("uid") or "")))
                 for b in bindings:
                     panel_id = int(b["panel_id"])
-                    if (str(cl["email"]), panel_id) in already_disabled:
-                        continue
                     targets.append(dict(email=cl["email"], panel_id=panel_id,
                                         remote_id=str(b.get("remote_id") or cl.get("uid") or "")))
     result = {"disabled": 0, "enabled": 0, "failed": 0}
@@ -8220,7 +8390,8 @@ def _reconcile_admin_credit_clients(admin_id):
                     continue
             if has_credit and not _panel_is_on(pid):
                 continue                  # پنل خاموش است؛ با روشن شدن پنل کاربر فعال می‌شود
-            prov.set_enabled(email, remote_id, enabled=has_credit)
+            if prov.set_enabled(email, remote_id, enabled=has_credit) is False:
+                raise _providers.PanelProviderError("تغییر وضعیت کاربر تأیید نشد")
             with db() as c:
                 if has_credit:
                     c.execute("DELETE FROM admin_credit_disabled_clients WHERE admin_id=? AND email=? AND panel_id=?",
@@ -8253,7 +8424,7 @@ def clients_add():
     # override is accepted only when the owner explicitly enabled that capability.
     if u["role"] == "admin":
         with db() as c:
-            ar = c.execute("SELECT coef,can_set_client_coef FROM admins WHERE id=? AND active=1", (u["id"],)).fetchone()
+            ar = c.execute("SELECT coef,can_set_client_coef,volume FROM admins WHERE id=? AND active=1", (u["id"],)).fetchone()
         if not ar:
             return jsonify(error="حساب ادمین فعال نیست"), 403
         if not bool(ar["can_set_client_coef"]):
@@ -8268,6 +8439,8 @@ def clients_add():
             return deny("max_create_per_day", f"سقف ساخت کاربر در ۲۴ ساعت ({cap}) پر شده است")
     if u["role"] != "owner" and (d.get("uuid") or d.get("sub_id")) and not has_perm("custom_identifiers"):
         return deny("custom_identifiers", "تعیین UUID/Sub ID دلخواه برای حساب شما مجاز نیست")
+    if u["role"] == "admin" and float(ar["volume"] or 0) <= 1e-9 and d.get("enable") not in (False, 0):
+        return jsonify(error="اعتبار ادمین صفر است؛ ابتدا حساب را شارژ کنید یا کاربر غیرفعال بسازید"), 403
     # Multi-panel creation: "assignments" carries one entry per panel with its
     # own resource selection (inbound ids for 3x-ui, group ids for PasarGuard).
     if isinstance(d.get("assignments"), list) and d.get("assignments"):
@@ -8279,6 +8452,10 @@ def clients_add():
     p = resolve_panel(d.get("panel"))
     if not p:
         return jsonify(error="پنل را انتخاب کنید"), 400
+    if not int(p.get("enabled", 1)):
+        return jsonify(error="پنل غیرفعال است"), 400
+    if u["role"] == "admin" and any(not admin_allows(u["id"], p["id"], ib) for ib in ibs):
+        return jsonify(error="به منابع این پنل دسترسی ندارید"), 403
     try:
         ib_list = _inbounds_for_create(p, ibs)
     except XErr as e:
@@ -8337,22 +8514,30 @@ def clients_add():
         return jsonify(error=taken[0]), taken[1]
     aid = 0
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if c.execute("SELECT 1 FROM clients WHERE sub_id=? OR sub_token=?", (subid, subid)).fetchone():
+            return jsonify(error="شناسه اشتراک تکراری است"), 409
         if u["role"] == "admin":
             aid = int(u["id"])
-            ensure_admin_group_mapping(c, aid, p["id"], admin_group)
         for nm, _, _ in row_list:
-            if c.execute("SELECT 1 FROM clients WHERE email=?", (nm,)).fetchone():
+            if c.execute("SELECT 1 FROM clients WHERE lower(email)=lower(?)", (nm,)).fetchone():
                 return jsonify(error=f"کاربری با نام «{nm}» وجود دارد"), 400
         if u["role"] == "admin":
             aid = u["id"]
-            for b in ibs:
-                if not admin_allows(aid, p["id"], b):
-                    return jsonify(error=f"به اینباند {b} دسترسی ندارید"), 403
-            a = c.execute("""SELECT max_clients,volume,
+            a = c.execute("""SELECT max_clients,volume,allowed,
                 (SELECT COUNT(*) FROM clients WHERE admin_id=a.id) n
-                FROM admins a WHERE id=?""", (aid,)).fetchone()
+                FROM admins a WHERE id=? AND active=1""", (aid,)).fetchone()
+            if not a:
+                return jsonify(error="حساب ادمین فعال نیست"), 403
+            allowed = _decoded_allowed(a["allowed"])
+            for b in ibs:
+                if allowed is not None and f"{p['id']}:{b}" not in allowed:
+                    return jsonify(error=f"به اینباند {b} دسترسی ندارید"), 403
+            if float(a["volume"] or 0) <= 1e-9 and d.get("enable") not in (False, 0):
+                return jsonify(error="اعتبار ادمین صفر است"), 403
             if a["max_clients"] and a["n"] + len(row_list) > a["max_clients"]:
                 return jsonify(error="به سقف تعداد کاربر رسیده‌اید"), 400
+            ensure_admin_group_mapping(c, aid, p["id"], admin_group)
             # Client volume is a service cap, not prepaid admin credit. Actual traffic
             # is charged asynchronously from 3x-ui counters by the usage ledger.
         try:
@@ -8538,7 +8723,7 @@ def _quota_policy_error(vol, days, *, vol_changed=True, days_changed=True):
 
 def _created_last_24h(actor_name):
     with db() as c:
-        r = c.execute("SELECT COUNT(*) n FROM audit WHERE action='client_add' AND actor=? AND ts>?",
+        r = c.execute("SELECT COUNT(*) n FROM audit WHERE action IN ('client_add','client_add_multi') AND COALESCE(outcome,1)=1 AND actor=? AND ts>?",
                       (actor_name, int(time.time()) - 86400)).fetchone()
     return int(r["n"] or 0)
 
@@ -9362,6 +9547,15 @@ def _mp_apply(email, desired, u):
             raise _providers.PanelProviderError("پنل حذف شده است")
         return _providers.get_provider(dp)
 
+    if (u or {}).get("role") != "owner":
+        for pid in want:
+            if pid not in cur:
+                try:
+                    if _prov(pid).get_user(email):
+                        return None, "کاربر همنام در پنل مقصد وجود دارد؛ فقط مالک می‌تواند آن را به حساب متصل کند", 409
+                except _providers.PanelProviderError as exc:
+                    return None, f"بررسی کاربر در پنل مقصد ناموفق بود: {exc}", 502
+
     results = []
     # 1) removals
     for pid in [x for x in cur if x not in want]:
@@ -9386,6 +9580,11 @@ def _mp_apply(email, desired, u):
                 raise _providers.PanelResourceError(bad_name)
             if enable is None:
                 enable = _mp_enabled_state(email, cur, _prov)
+                if (u or {}).get("role") == "admin":
+                    with db() as c:
+                        ar = c.execute("SELECT volume FROM admins WHERE id=? AND active=1", (u["id"],)).fetchone()
+                    if not ar or float(ar["volume"] or 0) <= 1e-9:
+                        enable = False
             p = panel_row(pid)
             kw = dict(username=email, quota_bytes=_effective_quota_bytes(local.get("volume") or 0, local.get("coef") or 1),
                       expire_ms=int(local.get("expiry") or 0), group_ids=[int(x) for x in a["ids"]],
@@ -9881,11 +10080,13 @@ def clients_edit(email):
         return jsonify(error="ضریب باید بیشتر از صفر و حداکثر ۱۰۰۰ باشد"), 400
     if actor["role"] == "admin" and r:
         with db() as c:
-            ar = c.execute("SELECT coef,can_set_client_coef FROM admins WHERE id=? AND active=1", (actor["id"],)).fetchone()
+            ar = c.execute("SELECT coef,can_set_client_coef,volume FROM admins WHERE id=? AND active=1", (actor["id"],)).fetchone()
         if not ar:
             return jsonify(error="حساب ادمین فعال نیست"), 403
         if not bool(ar["can_set_client_coef"]):
             coef = float(ar["coef"] or 1)
+        if d.get("enable") in (True, 1) and float(ar["volume"] or 0) <= 1e-9:
+            return jsonify(error="اعتبار ادمین صفر است؛ فعال‌سازی کاربر مجاز نیست"), 403
     # An admin without a per-client coefficient gives its own coefficient to every client it receives.
     if actor["role"] == "owner" and r and "admin_id" in d:
         _tgt = int(num(d.get("admin_id"), 0, 0, 2_000_000_000))
@@ -9897,14 +10098,6 @@ def clients_edit(email):
     # Do not send quota fields for status-only edits. In particular, a toggle
     # request contains only {enable: ...}; recalculating totalGB from stale/local
     # metadata can silently reset an existing 3x-ui quota to unlimited (0).
-    if actor["role"] != "owner" and "volume" in d:
-        # ادمین فقط تا سقف اعتبار حجمی خودش می‌تواند حجم کاربر را زیاد کند (حجم اسمی؛ کاهش اعتبار را برمی‌گرداند)
-        with db() as c:
-            a = c.execute("""SELECT volume,(SELECT COALESCE(SUM(volume),0) FROM clients WHERE admin_id=a.id) sold
-                             FROM admins a WHERE id=?""", (actor["id"],)).fetchone()
-        delta = (vol - float(rows[0]["volume"] or 0)) * len(rows)
-        if a and a["volume"] and delta > 0 and a["sold"] + delta > a["volume"] + 1e-9:
-            return jsonify(error=f"سهمیه‌ی حجم کافی نیست؛ {max(a['volume'] - a['sold'], 0):.2f} گیگ باقی مانده"), 400
     if actor["role"] != "owner":
         old_vol = float(rows[0].get("volume") or 0)
         vol_changed = "volume" in d and abs(vol - old_vol) > 1e-9
@@ -9958,9 +10151,13 @@ def clients_edit(email):
             return jsonify(error="ادمین انتخاب‌شده نامعتبر است"), 400
         if new_admin_id:
             with db() as c:
-                target_admin = c.execute("SELECT username,active FROM admins WHERE id=?", (new_admin_id,)).fetchone()
+                target_admin = c.execute("""SELECT username,active,max_clients,
+                    (SELECT COUNT(*) FROM clients WHERE admin_id=a.id) n FROM admins a WHERE id=?""", (new_admin_id,)).fetchone()
             if not target_admin or not target_admin["active"]:
                 return jsonify(error="ادمین انتخاب‌شده وجود ندارد یا غیرفعال است"), 400
+            moved_count = sum(1 for x in rows if int(x["admin_id"] or 0) != new_admin_id)
+            if target_admin["max_clients"] and target_admin["n"] + moved_count > target_admin["max_clients"]:
+                return jsonify(error="سقف تعداد کاربران ادمین مقصد پر شده است"), 400
             new_admin_name = str(target_admin["username"])
         ch["group"] = new_admin_name
     elif r and old_admin_id > 0:
@@ -9973,6 +10170,19 @@ def clients_edit(email):
     admin_changed = transfer_requested and new_admin_id != old_admin_id
     pending = False
     for x in rows:
+        if str(p.get("ptype") or "xui").lower() == "pasarguard":
+            try:
+                binding = next((b for b in _mp_bound_panels(x["email"]) if b["panel_id"] == p["id"]), {})
+                prov = PM.provider(p["id"])
+                status = ("active" if ch["enable"] else "disabled") if "enable" in ch else None
+                if any(k in ch for k in ("totalGB","expiryTime","comment","enable")):
+                    if prov.update_user(x["email"], binding.get("remote_id",""), quota_bytes=ch.get("totalGB"),
+                                        expire_ms=ch.get("expiryTime"), status=status, note=ch.get("comment")) is False:
+                        raise _providers.PanelProviderError("ویرایش کاربر تأیید نشد")
+                _mp_binding_status(x["email"], p["id"], "synced", "")
+            except _providers.PanelProviderError as exc:
+                return jsonify(error=str(exc)), 502
+            continue
         if push_client(p, x["email"], x["inbound"], **ch) == "pending":
             pending = True          # پنل دیر جواب داد؛ درخواست رسیده و در پس‌زمینه پیگیری می‌شود
             continue
@@ -10026,6 +10236,12 @@ def clients_edit(email):
                   enable=(bool(d["enable"]) if d.get("enable") in (True, False, 0, 1) else None),
                   panels=mp_results)
     failed_panels = [x for x in mp_results if not x["ok"]]
+    if ch.get("enable") is False and not pending:
+        with db() as c:
+            for x in rows:
+                confirmed = {p["id"]} | {r["panel_id"] for r in mp_results if r["ok"]}
+                for pid in confirmed:
+                    c.execute("DELETE FROM admin_credit_disabled_clients WHERE email=? AND panel_id=?", (x["email"], pid))
     if failed_panels:
         result["sync_errors"] = len(failed_panels)
     if pending:
@@ -10034,12 +10250,14 @@ def clients_edit(email):
 
 
 def _group(r):
-    key = r["sub_id"] or r["sub_token"]
-    field = "sub_id" if r["sub_id"] else "sub_token"
+    # A custom upstream subId is caller-chosen and is not proof of ownership.
+    # Only the shared random token groups legacy rows from the same creation.
+    key = r["sub_token"]
     if not key:
         return [r]
     with db() as c:
-        return c.execute(f"SELECT * FROM clients WHERE {field}=? AND panel_id=?", (key, r["panel_id"])).fetchall()
+        return c.execute("SELECT * FROM clients WHERE sub_token=? AND panel_id=? AND COALESCE(admin_id,0)=?",
+                         (key, r["panel_id"], int(r["admin_id"] or 0))).fetchall()
 
 
 def _delete_on_panel(pid, email, ib=0, uid="", remote_id=""):
@@ -10090,28 +10308,29 @@ def clients_del(email):
     targets = set(bound)
     # A user name is one identity across panels: remove it from every panel that still lists it,
     # not only from the panels registered in client_panel_bindings (admins included).
-    try:
-        targets.update(_panels_listing(email))
-    except Exception as e:
-        log.warning("panel listing for delete of %s failed: %s", email, str(e)[:200])
-    # Panels whose snapshot has never completed cannot tell us whether the user is there: look live.
     speculative = set()
-    with db() as c:
-        all_pids = [x["id"] for x in c.execute("SELECT id FROM panels")]
-    for _pid in all_pids:
-        if _pid in targets:
-            continue
-        _snap = SYNC.get(_pid)
-        if not _snap or not _snap.get("last_sync"):
-            speculative.add(_pid)
-    targets.update(speculative)
-    if owner:                      # the owner's list shows one row per name across all panels
-        hint = int(num(request.args.get("panel")))
-        if hint:
-            targets.add(hint)
-        if not r and not targets - {hint}:
-            with db() as c:        # snapshots may be cold: look on every panel
-                targets.update(x["id"] for x in c.execute("SELECT id FROM panels"))
+    if owner:
+        try:
+            targets.update(_panels_listing(email))
+        except Exception as e:
+            log.warning("panel listing for delete of %s failed: %s", email, str(e)[:200])
+        # Panels whose snapshot has never completed cannot tell us whether the user is there: look live.
+        with db() as c:
+            all_pids = [x["id"] for x in c.execute("SELECT id FROM panels")]
+        for _pid in all_pids:
+            if _pid in targets:
+                continue
+            _snap = SYNC.get(_pid)
+            if not _snap or not _snap.get("last_sync"):
+                speculative.add(_pid)
+        targets.update(speculative)
+        if owner:                      # the owner's list shows one row per name across all panels
+            hint = int(num(request.args.get("panel")))
+            if hint:
+                targets.add(hint)
+            if not r and not targets - {hint}:
+                with db() as c:        # snapshots may be cold: look on every panel
+                    targets.update(x["id"] for x in c.execute("SELECT id FROM panels"))
     targets.discard(primary)
 
     # The primary panel goes first: if it fails, nothing is removed and the record stays.
@@ -10138,6 +10357,15 @@ def clients_del(email):
                 continue          # only a guess that the user is there; an unreachable panel is not an error
             results.append(dict(panel_id=pid, name=name, ok=False, error=str(e)[:200]))
     failed = [x for x in results if not x["ok"]]
+
+    if r and failed:
+        # Keep the registration and failed bindings so a retry can finish cleanly.
+        # Never settle/refund traffic for a subscription still present on a panel.
+        for item in failed:
+            _mp_binding_status(email, item["panel_id"], "error", item.get("error",""))
+        audit("client_delete_partial", email, ok=False)
+        return jsonify(error="حذف بعضی پنل‌ها ناموفق بود؛ ثبت کاربر برای تلاش مجدد حفظ شد",
+                       partial=True, panels=results, sync_errors=len(failed)), 502
 
     if r:
         refunded_aid = int(r["admin_id"] or 0)
@@ -10203,7 +10431,7 @@ def _xexp_to_days(exp):
 
 def _xpanel():
     arg = request.args.get("panel") or request.headers.get("X-Panel")
-    return (resolve_panel(arg) if arg else None) or first_panel()
+    return resolve_panel(arg) if arg else first_panel()
 
 
 def _xcall(view, body, *args):
@@ -10224,7 +10452,9 @@ def _xcreate(client, inbound_ids):
     if not email:
         return _xr(False, "email الزامی است")
     p = _xpanel()
-    d = {"name": email, "panel": p["id"] if p else None, "inbounds": list(inbound_ids),
+    if not p:
+        return _xr(False, "پنل پیدا نشد"), 404
+    d = {"name": email, "panel": p["id"], "inbounds": list(inbound_ids),
          "volume": float(client.get("totalGB") or 0) / GB}
     days, first_use = _xexp_to_days(client.get("expiryTime"))
     d["days"] = days
@@ -10372,7 +10602,8 @@ def _xvisible(p):
 
 
 def _xclient_obj(s):
-    return {"id": s.get("uid", ""), "email": s["email"], "subId": s.get("subId", ""), "enable": bool(s.get("enable", True)),
+    return {"id": s.get("uid", "") if has_perm("view_configs") else "", "email": s["email"],
+            "subId": s.get("subId", "") if has_perm("view_sub_links") else "", "enable": bool(s.get("enable", True)),
             "totalGB": int(s.get("total") or 0), "expiryTime": int(s.get("expiryTime") or 0), "limitIp": 0,
             "tgId": s.get("tgId") or 0, "reset": 0, "up": int(s.get("up") or 0), "down": int(s.get("down") or 0),
             "inboundIds": s.get("ibs") or [], "comment": ""}
@@ -10720,7 +10951,8 @@ def _sub_ctx(token):
         matches = c.execute("SELECT * FROM clients WHERE sub_id=?", (token,)).fetchall()
         if matches:
             panel_ids = {int(x["panel_id"] or 0) for x in matches}
-            if len(panel_ids) != 1:
+            owner_ids = {int(x["admin_id"] or 0) for x in matches}
+            if len(panel_ids) != 1 or len(owner_ids) != 1:
                 return None
             r = matches[0]
             rows = [dict(x) for x in matches]
@@ -10728,8 +10960,8 @@ def _sub_ctx(token):
             r = c.execute("SELECT * FROM clients WHERE sub_token=?", (token,)).fetchone()
             if not r:
                 return None
-            rows = [dict(x) for x in c.execute("SELECT * FROM clients WHERE sub_token=? AND panel_id=?",
-                                               (token, r["panel_id"]))]
+            rows = [dict(x) for x in c.execute("SELECT * FROM clients WHERE sub_token=? AND panel_id=? AND COALESCE(admin_id,0)=?",
+                                               (token, r["panel_id"], int(r["admin_id"] or 0)))]
     p = panel_row(r["panel_id"])
     return (p, rows) if p else None
 
@@ -11439,6 +11671,16 @@ def client_sub_reset(email):
     return jsonify(ok=1, link=link, qr=_qr_data(link), email=email, local_warning=_is_local_base(base))
 
 
+def _reset_usage_baseline(email, pid):
+    # حسابداری: شمارندهٔ مبنا صفر می‌شود و snap_ts جلو می‌رود تا هیچ اسنپ‌شاتِ
+    # قدیمیِ قبل از ریست (با عدد بزرگ) دوباره به ادمین کسر نشود. ledger دست‌نخورده می‌ماند.
+    now = int(time.time())
+    with db() as c:
+        c.execute("UPDATE admin_usage_state SET last_up=0,last_down=0,last_seen=?,snap_ts=MAX(COALESCE(snap_ts,0),?) "
+                  "WHERE panel_id=? AND lower(email)=lower(?)", (now, float(now) + 1.0, pid, email))
+    IBC.pop(pid, None); CLC.pop(pid, None); _snap_dirty(pid)
+
+
 @app.post("/api/clients/<email>/traffic/reset")
 @auth()
 def client_traffic_reset(email):
@@ -11456,46 +11698,53 @@ def client_traffic_reset(email):
     p = panel_row(pid)
     if not p:
         return jsonify(error="پنل متصل پیدا نشد"), 404
-    ids = []
-    try:
-        stored = json.loads(r.get("inbounds") or "[]")
-    except (ValueError, TypeError):
-        stored = []
-    for v in list(stored if isinstance(stored, list) else [stored]) + [r.get("inbound")]:
+    if str(p.get("ptype") or "xui").lower() == "pasarguard":
         try:
-            i = int(v)
-        except (TypeError, ValueError):
-            continue
-        if i > 0 and i not in ids:
-            ids.append(i)
-    qe = quote(email, safe="")
-    paths = [f"/panel/api/inbounds/{i}/resetClientTraffic/{qe}" for i in ids]
-    paths.append(f"/panel/api/clients/resetTraffic/{qe}")      # 3x-ui با API جدید کلاینت‌ها
-    done, last_err = False, ""
-    for path in paths:
+            with db() as c:
+                binding = c.execute("SELECT remote_id FROM client_panel_bindings WHERE email=? AND panel_id=?",
+                                    (email, pid)).fetchone()
+            if not PM.provider(pid).reset_user_traffic(email, binding["remote_id"] if binding else ""):
+                raise _providers.PanelProviderError("ریست ترافیک روی پنل ناموفق بود")
+        except _providers.PanelProviderError as exc:
+            return jsonify(error=str(exc)), 502
+    else:
+        ids = []
         try:
-            j = jx(xui(p, "POST", path))
-        except XNotFound:
-            continue
-        except XErr as e:
-            last_err = str(e)
-            continue
-        if isinstance(j, dict) and j.get("success"):
-            done = True
-            break
-        last_err = str((j or {}).get("msg") or "") if isinstance(j, dict) else ""
-    if not done:
-        return jsonify(error=("ریست ترافیک روی پنل ناموفق بود" + (f": {last_err[:160]}" if last_err else ""))), 502
-    # حسابداری: شمارندهٔ مبنا صفر می‌شود و snap_ts جلو می‌رود تا هیچ اسنپ‌شاتِ
-    # قدیمیِ قبل از ریست (با عدد بزرگ) دوباره به ادمین کسر نشود. ledger دست‌نخورده می‌ماند.
-    now = int(time.time())
-    with db() as c:
-        c.execute("UPDATE admin_usage_state SET last_up=0,last_down=0,last_seen=?,snap_ts=MAX(COALESCE(snap_ts,0),?) "
-                  "WHERE panel_id=? AND lower(email)=lower(?)", (now, float(now) + 1.0, pid, email))
-    IBC.pop(pid, None); CLC.pop(pid, None); _snap_dirty(pid)
+            stored = json.loads(r.get("inbounds") or "[]")
+        except (ValueError, TypeError):
+            stored = []
+        for v in list(stored if isinstance(stored, list) else [stored]) + [r.get("inbound")]:
+            try:
+                i = int(v)
+            except (TypeError, ValueError):
+                continue
+            if i > 0 and i not in ids:
+                ids.append(i)
+        qe = quote(email, safe="")
+        paths = [f"/panel/api/inbounds/{i}/resetClientTraffic/{qe}" for i in ids]
+        paths.append(f"/panel/api/clients/resetTraffic/{qe}")      # 3x-ui با API جدید کلاینت‌ها
+        done, last_err = False, ""
+        for path in paths:
+            try:
+                j = jx(xui(p, "POST", path))
+            except XNotFound:
+                continue
+            except XErr as e:
+                last_err = str(e)
+                continue
+            if isinstance(j, dict) and j.get("success"):
+                done = True
+                break
+            last_err = str((j or {}).get("msg") or "") if isinstance(j, dict) else ""
+        if not done:
+            return jsonify(error=("ریست ترافیک روی پنل ناموفق بود" + (f": {last_err[:160]}" if last_err else ""))), 502
+    _reset_usage_baseline(email, pid)
     mp = _mp_fanout(email, exclude_pid=int(pid), reset_traffic=True)
     mp_results = [dict(panel_id=k, ok=v["ok"], error=v.get("error", "")) for k, v in mp.items()]
     audit("client_traffic_reset", email)
+    if any(not v["ok"] for v in mp_results):
+        return jsonify(error="ترافیک پنل اصلی ریست شد اما ریست بعضی پنل‌های دیگر ناموفق بود",
+                       partial=True, email=email, panels=mp_results), 502
     return jsonify(ok=1, email=email, panels=mp_results)
 
 
@@ -11608,6 +11857,7 @@ def _build_backup(password=""):
     with db() as c:
         # Host monitoring samples are disposable telemetry and dominate backup size.
         # Restore only replaces tables listed in the file, so local history is kept.
+        c.execute("BEGIN")  # every table must come from the same SQLite snapshot
         names = [t for t in _backup_table_names(c) if t != "server_metrics_history"]
         data["table_names"] = names
         for table in names:
@@ -11751,7 +12001,7 @@ def _xp_unwrap(f, pw):
     names = f.get("table_names") or list(tabs.keys())  # v3 compatibility
     if not isinstance(names, list) or not names or any(not isinstance(t, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t) for t in names):
         raise ValueError("فهرست جدول‌های بکاپ نامعتبر است")
-    if any(not isinstance(tabs.get(t, []), list) for t in names):
+    if len(set(names)) != len(names) or any(t not in tabs or not isinstance(tabs[t], list) for t in names):
         raise ValueError("داده یکی از جدول‌های بکاپ ناقص است")
     for required in ("admins", "panels", "clients"):
         if required not in names:
@@ -11765,12 +12015,26 @@ def _xp_unwrap(f, pw):
 
 
 def _xp_apply(tabs, skip_unknown=False, report=None):
+    # Validate all attachments BEFORE replacing any database rows.
     files = tabs.pop("__files__", {}) if isinstance(tabs, dict) else {}
+    decoded_files = {}
+    receipt_root = os.path.realpath(BULK_RECEIPTS_DIR)
+    for filename, encoded in files.items():
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise ValueError("فایل رسید در بکاپ نامعتبر است") from exc
+        if len(raw) > 20 * 1024 * 1024 or os.path.basename(filename) != filename:
+            raise ValueError("فایل رسید در بکاپ نامعتبر است")
+        target = os.path.realpath(os.path.join(receipt_root, filename))
+        if not target.startswith(receipt_root + os.sep):
+            raise ValueError("مسیر فایل رسید نامعتبر است")
+        decoded_files[filename] = raw
     safe = _safety_copy()
     c = db()
     try:
-        c.execute("PRAGMA defer_foreign_keys=ON")
         c.execute("BEGIN IMMEDIATE")
+        c.execute("PRAGMA defer_foreign_keys=ON")
         subbranding_admin._table(c)  # this build's own table; it was only created lazily, so it looked unknown
         existing = set(_backup_table_names(c))
         incoming = set(tabs)
@@ -11806,6 +12070,8 @@ def _xp_apply(tabs, skip_unknown=False, report=None):
                             t, ", ".join(sorted(dropped)))
                 if report is not None:
                     report.setdefault("dropped_columns", {})[t] = sorted(dropped)
+        if "admins" in incoming:
+            c.execute("UPDATE admins SET session_epoch=abs(random()%2147483647)+1")
         if "sales_orders" in incoming and "sales_order_payments" not in incoming:
             c.execute("DELETE FROM sales_order_payments")
             migrations.backfill_legacy_order_payments(c)
@@ -11820,10 +12086,7 @@ def _xp_apply(tabs, skip_unknown=False, report=None):
     # basenames validated by _xp_unwrap; a failed write is surfaced, never called success.
     try:
         os.makedirs(BULK_RECEIPTS_DIR, mode=0o700, exist_ok=True)
-        for filename, encoded in files.items():
-            raw = base64.b64decode(encoded, validate=True)
-            if len(raw) > 20 * 1024 * 1024:
-                raise ValueError("فایل رسید بیش از حد بزرگ است")
+        for filename, raw in decoded_files.items():
             target = os.path.realpath(os.path.join(BULK_RECEIPTS_DIR, filename))
             if not target.startswith(os.path.realpath(BULK_RECEIPTS_DIR) + os.sep):
                 raise ValueError("مسیر فایل رسید نامعتبر است")
@@ -12376,6 +12639,7 @@ def my_api_keys_list():
     with db() as c:
         rows = c.execute("""SELECT k.id,k.name,k.key_prefix,k.permissions,k.created_at,k.expires_at,k.last_used_at,
             k.last_used_ip,k.is_active,k.rate_limit,
+            CASE WHEN k.created_by LIKE 'self:%' THEN 0 ELSE 1 END AS owner_managed,
             (SELECT COUNT(*) FROM api_request_logs l WHERE l.api_key_id=k.id) AS request_count
             FROM api_keys k WHERE k.owner_admin_id=? ORDER BY k.id DESC""", (aid,)).fetchall()
     out = []
@@ -12384,6 +12648,7 @@ def my_api_keys_list():
         try: item["permissions"] = json.loads(item["permissions"] or "[]")
         except Exception: item["permissions"] = []
         item["is_active"] = bool(item["is_active"])
+        item["owner_managed"] = bool(item["owner_managed"])
         item["status"] = "expired" if item["expires_at"] and int(item["expires_at"]) <= int(time.time()) else ("active" if item["is_active"] else "disabled")
         out.append(item)
     return jsonify(ok=True, keys=out, limits=dict(max_api_keys=int((g.limits or {}).get("max_api_keys") or 0), rate_limit_cap=_my_rate_cap()),
@@ -12460,12 +12725,15 @@ def my_api_keys_update(key_id):
     if not fields: return jsonify(error="تغییری ارسال نشده است"), 400
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
-        if not c.execute("SELECT 1 FROM api_keys WHERE id=? AND owner_admin_id=?", (key_id, aid)).fetchone():
+        row = c.execute("SELECT is_active,expires_at FROM api_keys WHERE id=? AND owner_admin_id=? AND created_by LIKE 'self:%'", (key_id, aid)).fetchone()
+        if not row:
             return jsonify(error="API Key پیدا نشد"), 404
-        if activate:
+        future_active = bool(d.get("is_active", row["is_active"]))
+        future_expiry = int(d.get("expires_at", row["expires_at"]) or 0)
+        if future_active and (not future_expiry or future_expiry > int(time.time())):
             err = _my_key_limit_error(c, aid, exclude=key_id)
             if err: return jsonify(error=err), 400
-        c.execute("UPDATE api_keys SET " + ",".join(fields) + " WHERE id=? AND owner_admin_id=?", values + [key_id, aid])
+        c.execute("UPDATE api_keys SET " + ",".join(fields) + " WHERE id=? AND owner_admin_id=? AND created_by LIKE 'self:%'", values + [key_id, aid])
     audit("my_api_key_update", key_id)
     return jsonify(ok=True)
 
@@ -12476,7 +12744,7 @@ def my_api_keys_delete(key_id):
     aid = _my_admin_id()
     if not aid: return jsonify(error="این بخش مخصوص حساب ادمین است"), 403
     with db() as c:
-        cur = c.execute("UPDATE api_keys SET is_active=0 WHERE id=? AND owner_admin_id=?", (key_id, aid))
+        cur = c.execute("UPDATE api_keys SET is_active=0 WHERE id=? AND owner_admin_id=? AND created_by LIKE 'self:%'", (key_id, aid))
     if not cur.rowcount: return jsonify(error="API Key پیدا نشد"), 404
     audit("my_api_key_revoke", key_id)
     return jsonify(ok=True)
@@ -12491,14 +12759,14 @@ def my_api_keys_delete_permanently(key_id):
         return jsonify(error="این بخش مخصوص حساب ادمین است"), 403
     with db() as c:
         row = c.execute(
-            "SELECT id,name FROM api_keys WHERE id=? AND owner_admin_id=?",
+            "SELECT id,name FROM api_keys WHERE id=? AND owner_admin_id=? AND created_by LIKE 'self:%'",
             (key_id, aid)
         ).fetchone()
         if not row:
             return jsonify(error="API Key پیدا نشد"), 404
         c.execute("DELETE FROM api_request_logs WHERE api_key_id=?", (key_id,))
         c.execute("DELETE FROM api_rate_windows WHERE key_id=?", (key_id,))
-        c.execute("DELETE FROM api_keys WHERE id=? AND owner_admin_id=?", (key_id, aid))
+        c.execute("DELETE FROM api_keys WHERE id=? AND owner_admin_id=? AND created_by LIKE 'self:%'", (key_id, aid))
     audit("my_api_key_delete", f"{key_id}:{row['name']}")
     return jsonify(ok=True, deleted=True)
 

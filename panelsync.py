@@ -175,12 +175,15 @@ def parse_modern_clients(obj):
         tr = it.get("traffic") if isinstance(it.get("traffic"), dict) else {}
         ibs = int_list(it.get("inboundIds") if it.get("inboundIds") is not None else
                        it.get("inbound_ids", it.get("inbounds", it.get("inboundId"))))
+        fields = {"up": tr.get("up", it.get("up")), "down": tr.get("down", it.get("down")),
+                  "expiryTime": it.get("expiryTime", it.get("expiry")),
+                  "total": it.get("totalGB", it.get("total", tr.get("total")))}
         out.append({"email": em, "email_key": _email_key(em),
-                    "up": to_int(tr.get("up", it.get("up"))),
-                    "down": to_int(tr.get("down", it.get("down"))),
-                    "expiryTime": to_int(it.get("expiryTime", it.get("expiry", 0))),
+                    **{k: to_int(v) for k, v in fields.items()},
+                    # Presence, not truthiness, distinguishes reset/unlimited from missing fields.
+                    "present": {k for k, v in fields.items() if v not in (None, "")} |
+                               ({"enable"} if it.get("enable") is not None else set()),
                     "enable": it.get("enable", True),
-                    "total": to_int(it.get("totalGB", it.get("total", tr.get("total", 0)))),
                     "inbounds": ibs, "subId": it.get("subId") or "", "raw": it})
     return out, skipped
 
@@ -198,11 +201,12 @@ def combine(inbound_clients, modern_clients):
         for x in ibs:
             if x not in o["ibs"]:
                 o["ibs"].append(x)
-        o.update(up=s["up"] or o["up"], down=s["down"] or o["down"],
-                 total=s.get("total") or o["total"],
-                 expiryTime=s["expiryTime"] or o["expiryTime"],
-                 enable=s.get("enable", o["enable"]),
-                 subId=s.get("subId") or o["subId"])
+        present = s.get("present", set(s))
+        for field in ("up", "down", "total", "expiryTime", "enable"):
+            if field in present and s.get(field) is not None:
+                o[field] = s[field]
+        if s.get("subId"):
+            o["subId"] = s["subId"]
     # Some 3x-ui forks return absolute expiry in seconds instead of milliseconds.
     # Normalize positive timestamps before AMPanel compares them with browser epoch ms.
     for client in out.values():

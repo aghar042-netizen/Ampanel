@@ -597,17 +597,16 @@ class PasarguardProvider(BasePanelProvider):
 
     def normalize_user(self, row, fallback_username=""):
         """UserResponse (or UserCreate echo) → normalized dict."""
-        expire = _field(row, "expire", default=None)
+        raw_expire = _field(row, "expire", default=None)
+        # Preserve ISO strings before trying integer conversion. A naive date is UTC.
         try:
-            expire = int(expire) if expire is not None else 0
-        except (TypeError, ValueError):
-            expire = 0
-        # API may return epoch seconds or an ISO datetime string
-        if isinstance(expire, str) and expire:
+            expire = int(raw_expire) if raw_expire is not None else 0
+        except (TypeError, ValueError, OverflowError):
             try:
-                from datetime import datetime
-                expire = int(datetime.fromisoformat(str(expire).replace("Z", "+00:00")).timestamp())
-            except ValueError:
+                from datetime import datetime, timezone
+                dt = datetime.fromisoformat(str(raw_expire).replace("Z", "+00:00"))
+                expire = int((dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp())
+            except (TypeError, ValueError, OverflowError, OSError):
                 expire = 0
         if 0 < expire < 100_000_000_000:
             expire *= 1000                      # seconds -> ms (AMPanel convention)
@@ -644,6 +643,13 @@ class PasarguardProvider(BasePanelProvider):
         if quota_bytes is not None:
             payload["data_limit"] = int(quota_bytes) if int(quota_bytes) > 0 else None
         if expire_ms is not None:
+            # Editing an expiry is not a request to enable a manually/credit-disabled user.
+            if status is None:
+                current = self.get_user(username, remote_id)
+                if current is None:
+                    raise PanelNotFound(f"کاربر «{username}» پیدا نشد")
+                if str(current.get("status") or "").lower() in ("disabled", "disable", "inactive"):
+                    status = "disabled"
             payload.update(self._expire_fields(expire_ms))
             if (expire_ms or 0) > 0 and status in (None, "on_hold"):
                 status = "active"               # absolute expiry -> no longer on_hold
@@ -724,18 +730,18 @@ class PasarguardProvider(BasePanelProvider):
                 params += f"&username={requests.utils.quote(str(search), safe='')}"
             j = self._json(self._call("GET", "/api/users" + params, ok=(200,)))
             body = j.get("obj") if isinstance(j, dict) and isinstance(j.get("obj"), dict) else j
-            rows = body.get("users") if isinstance(body, dict) else None
-            if rows is None and isinstance(body, dict):
-                rows = body.get("items") or body.get("data") or []
-            rows = rows if isinstance(rows, list) else []
+            rows = next((body[k] for k in ("users", "items", "data") if isinstance(body, dict) and k in body), None)
+            if not isinstance(rows, list):
+                raise PanelResourceError("پاسخ لیست کاربران پاسارگارد نامعتبر است؛ همگام‌سازی متوقف شد")
             for raw in rows:
                 if not isinstance(raw, dict):
-                    continue
+                    raise PanelResourceError("ردیف نامعتبر در لیست کاربران پاسارگارد")
                 user = self.normalize_user(raw)
                 key = str(user.get("username") or "").casefold()
-                if key and key not in seen:
-                    seen.add(key)
-                    out.append(user)
+                if not key or key in seen:
+                    raise PanelResourceError("نام کاربری نامعتبر یا تکراری در صفحه‌بندی پاسارگارد")
+                seen.add(key)
+                out.append(user)
             total = _field(body, "total", "count", default=None) if isinstance(body, dict) else None
             try:
                 total = int(total) if total is not None else None
@@ -743,6 +749,8 @@ class PasarguardProvider(BasePanelProvider):
                 total = None
             got = len(rows)
             if got == 0:
+                if total is not None and offset < total:
+                    raise PanelResourceError("لیست کاربران پاسارگارد ناقص است؛ داده محلی حفظ شد")
                 break
             if total is not None:
                 if offset + got >= total:

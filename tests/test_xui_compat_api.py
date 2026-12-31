@@ -19,7 +19,8 @@ class XuiCompat(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.owner = xp.app.test_client()
-        assert post(cls.owner, "/api/login", {"username": "owner", "password": "test-owner-password-123"}).status_code == 200
+        with cls.owner.session_transaction() as session:
+            session["u"] = {"role": "owner", "id": 1, "name": "owner"}
         with xp.db() as c:
             c.execute("INSERT INTO panels(name,url,username,pw,token,verify) VALUES('main','http://127.0.0.1:1','u',?,?,0)",
                       (xp.enc("x"), ""))

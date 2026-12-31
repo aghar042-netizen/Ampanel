@@ -33,12 +33,12 @@ def test_stable_insight_migration_is_additive_and_idempotent(tmp_path):
 def test_stable_insight_migration_is_registered_as_version_13():
     entry = next(m for m in migrations.MIGRATIONS if m[0] == 13)
     assert entry[1] == "stable_insight_foundation"
-    assert migrations.MIGRATIONS[-1][0] == 20
+    assert migrations.MIGRATIONS[-1][0] == 21
 
 
 def test_stablevpn_migrations_are_registered_after_multi_panel():
-    assert migrations.MIGRATIONS[-2][0:2] == (19, "stablevpn")
-    assert migrations.MIGRATIONS[-1][0:2] == (20, "stablevpn_security_and_indexes")
+    assert migrations.MIGRATIONS[-3][0:2] == (19, "stablevpn")
+    assert migrations.MIGRATIONS[-2][0:2] == (20, "stablevpn_security_and_indexes")
 
 
 def test_unified_multi_panel_migration_creates_backup_tables_idempotently(tmp_path):

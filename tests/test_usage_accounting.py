@@ -20,6 +20,9 @@ class UsageAccountingTests(unittest.TestCase):
 
     def setUp(self):
         with xp.db() as c:
+            for pid in (77, 78):
+                c.execute("INSERT OR IGNORE INTO panels(id,name,url,enabled) VALUES(?,?,?,1)", (pid, f"usage-test-{pid}", "http://test.invalid"))
+                c.execute("UPDATE panels SET enabled=1 WHERE id=?", (pid,))
             c.execute("DELETE FROM admin_usage_state WHERE panel_id=77 AND email='usage-client'")
             c.execute("DELETE FROM admin_usage_ledger WHERE email='usage-client'")
             c.execute("DELETE FROM admin_credit_disabled_clients WHERE admin_id=9001")

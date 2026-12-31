@@ -237,7 +237,10 @@ def sanitize_policy(raw, partial=False):
     out = {}
     for k in PERMISSION_KEYS:
         if k in raw:
-            out[k] = bool(raw[k])
+            v = raw[k]
+            # JSON/form strings such as "false" or "0" must never grant access.
+            out[k] = v is True or (type(v) in (int, float) and v == 1) or (
+                isinstance(v, str) and v.strip().lower() in ("true", "1", "on", "yes"))
         elif not partial:
             out[k] = False
     lim_raw = raw.get("limits") if isinstance(raw.get("limits"), dict) else {}
@@ -278,9 +281,13 @@ def effective_policy(account_type, stored=None, role_defaults=None):
 # the handlers in app.py. Owner-only endpoints are deliberately not delegable.
 ROLE_PERMISSIONS = {
     "clients_list": "view_clients", "clients_add": "create_clients",
+    "xui_compat_clients_list": "view_clients", "xui_compat_clients_get": "view_clients",
+    "xui_compat_client_traffics": "view_clients",
     "clients_edit": "edit_clients", "client_rename": "edit_clients", "clients_del": "delete_clients",
     "clients_bulk_inbounds": "bulk_change_inbounds", "clients_bulk_coef": "bulk_change_coef",
     "clients_refresh": "refresh_clients", "online_clients_list": "view_online_clients",
+    "client_usage_breakdown": "view_clients", "client_assignments_get": "view_clients",
+    "clients_bulk_assignments": "bulk_change_inbounds",
     "client_sub": "view_sub_links", "client_configs": "view_configs",
     "client_sub_reset": "reset_sub_link",
     "client_traffic_reset": "reset_sub_link",
@@ -294,7 +301,7 @@ ROLE_PERMISSIONS = {
     "sales_receivables_settle": "manage_own_sales", "sales_orders_csv": "manage_own_sales",
     "my_api_keys_list": "manage_own_api_keys", "my_api_keys_create": "manage_own_api_keys",
     "my_api_keys_update": "manage_own_api_keys", "my_api_keys_delete": "manage_own_api_keys",
-    "my_api_keys_logs": "manage_own_api_keys",
+    "my_api_keys_logs": "manage_own_api_keys", "my_api_keys_delete_permanently": "manage_own_api_keys",
     "monitoring": "view_monitoring", "host_metrics": "view_monitoring",
     "server_overview": "view_server_overview", "server_overview_history": "view_server_overview",
     "health_diagnostics": "view_health", "audit_list": "view_audit_own",

@@ -30,7 +30,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_upgrade_preserves_data_and_adds_columns(self):
         self.legacy_db()
-        self.assertEqual(migrations.run(self.path), list(range(1, 21)))
+        self.assertEqual(migrations.run(self.path), list(range(1, 22)))
         c = sqlite3.connect(self.path)
         self.assertEqual(c.execute("SELECT email,volume,sub_id FROM clients").fetchall(), [("a@x", 10.0, "sid1")])
         self.assertEqual(c.execute("SELECT group_name FROM clients WHERE email='a@x'").fetchone(), ("reseller",))
@@ -41,6 +41,7 @@ class MigrationTests(unittest.TestCase):
             self.assertIn(needed, cols)
         # existing audit row keeps its data and gets the default outcome
         self.assertEqual(c.execute("SELECT actor,outcome FROM audit").fetchall(), [("owner", 1)])
+        self.assertEqual(c.execute("SELECT username,session_epoch FROM admins").fetchone(), ("reseller",1))
         self.assertEqual(c.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0], migrations.MIGRATIONS[-1][0])
         history_cols = [r[1] for r in c.execute("PRAGMA table_info(client_admin_history)")]
         self.assertIn("description", history_cols)

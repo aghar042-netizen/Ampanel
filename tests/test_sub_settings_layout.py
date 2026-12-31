@@ -28,6 +28,9 @@ class SubSettingsLayoutTest(unittest.TestCase):
     def test_grouping(self):
         # Windows may expose node as a .cmd shim that CreateProcess cannot launch
         # directly (WinError 2); use the shell there so the assertions still run.
-        r = subprocess.run("node -e " + subprocess.list2cmdline([JS]), cwd=HERE,
-                           capture_output=True, text=True, shell=(os.name == "nt"))
+        cmd = [shutil.which("node"), "-e", JS]
+        if os.name == "nt" and cmd[0].lower().endswith((".cmd", ".bat")):
+            cmd = subprocess.list2cmdline(cmd)
+        r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True,
+                           shell=isinstance(cmd, str))
         self.assertEqual(r.returncode, 0, r.stderr)

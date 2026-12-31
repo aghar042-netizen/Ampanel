@@ -396,7 +396,7 @@ class AtomicityTests(MultiCreateBase):
 class AdminScopeTests(MultiCreateBase):
     def test_08_admin_with_empty_allowance_rejected(self):
         # allowed=[] means "no access at all" (legacy semantics: NULL would be unrestricted)
-        r = self.c.post("/api/admins", json=dict(username="res1", password="RE-res1-Pass-1!", allowed=[]))
+        r = self.c.post("/api/admins", json=dict(username="res1", password="RE-res1-Pass-1!", volume=10, allowed=[]))
         self.assertIn(r.status_code, (200, 201))
         ac = xp.app.test_client()
         self.assertEqual(ac.post("/api/login", json={"username": "res1", "password": "RE-res1-Pass-1!"}).status_code, 200)
@@ -409,7 +409,7 @@ class AdminScopeTests(MultiCreateBase):
         self.assertIn("دسترسی ندارید", r.get_json()["error"])
 
     def test_09_admin_with_allowance_creates(self):
-        r = self.c.post("/api/admins", json=dict(username="res2", password="RE-res2-Pass-1!",
+        r = self.c.post("/api/admins", json=dict(username="res2", password="RE-res2-Pass-1!", volume=10,
                                                  allowed=[f"{self.xui_pid}:1", f"{self.pg_pid}:g1"]))
         self.assertIn(r.status_code, (200, 201))
         ac = xp.app.test_client()
@@ -427,7 +427,7 @@ class AdminScopeTests(MultiCreateBase):
         self.assertIn("adm2", self.xui.added)
 
     def test_10_admin_allowed_only_one_panel_rejected_for_other(self):
-        r = self.c.post("/api/admins", json=dict(username="res3", password="RE-res3-Pass-1!",
+        r = self.c.post("/api/admins", json=dict(username="res3", password="RE-res3-Pass-1!", volume=10,
                                                  allowed=[f"{self.xui_pid}:1"]))
         self.assertIn(r.status_code, (200, 201))
         ac = xp.app.test_client()

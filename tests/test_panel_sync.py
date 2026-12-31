@@ -60,6 +60,12 @@ class FakeXui:
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
+                # AMPanel asks for a fresh TCP connection. Advertise the close
+                # in the HTTP/1.1 response before closing so urllib3 cannot race
+                # the fake server and try a socket it already intends to close.
+                if self.headers.get("Connection", "").lower() == "close":
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
                 if cookie:
                     self.send_header("Set-Cookie", f"3x-ui={cookie}; Path=/")
                 self.end_headers()
